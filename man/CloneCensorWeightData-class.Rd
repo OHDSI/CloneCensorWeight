@@ -30,9 +30,26 @@ overlapping the prior-use lookback window and follow-up.
 \item \code{covariates}, \code{covariateRef}, \code{analysisRef}: baseline covariates in FeatureExtraction format.
 }
 
+Data with time-varying covariates (\code{timeVaryingCovariateSettings} of
+\code{\link[=createGetDbCloneCensorWeightDataArgs]{createGetDbCloneCensorWeightDataArgs()}}) also have these tables, which the baseline tables do not
+include:
+\itemize{
+\item \code{timeVaryingCovariates}: \code{rowId}, \code{covariateId}, \code{startDay}, \code{endDay}, \code{covariateValue}. The value of
+covariate \code{covariateId} on days \code{startDay..endDay} (since the row's index date, lag applied) is
+\code{covariateValue}, and 0 on days without a row. The rows of one \code{rowId} and \code{covariateId} do not
+overlap, and \verb{0 <= startDay <= endDay <=} the \code{endDay} of the settings.
+\item \code{timeVaryingCovariateRef}: \code{covariateId}, \code{covariateName}, \code{analysisId}, \code{conceptId}, \code{transform}
+(see \code{\link[=createTimeVaryingCovariate]{createTimeVaryingCovariate()}}), \code{isBinary} (\code{"Y"} or \code{"N"}), and \code{source}
+(\code{"featureExtraction"}, \code{"custom"} or \code{"simulation"}).
+\item \code{timeVaryingAnalysisRef}: the columns of \code{analysisRef}, one row per analysis of the time-varying
+covariates.
+}
+
 All days are relative to the index date (\code{cohortStartDate}, day 0). The \code{metaData} attribute is a
 list with at least \code{targetId}, \code{treatmentIds} (named by role: \code{treatment} and optionally
-\code{comparatorTreatment}), \code{outcomeIds}, \code{populationSize}, and \code{attrition}.
+\code{comparatorTreatment}), \code{outcomeIds}, \code{populationSize}, and \code{attrition}; with time-varying covariates,
+also \code{timeVaryingCovariates}, a list with \code{endDay} and \code{lagDays} of the settings (and, when extracted,
+\code{counts}).
 
 A \code{CloneCensorWeightData} is created using \code{getDbCloneCensorWeightData()} or
 \code{\link[=createCloneCensorWeightData]{createCloneCensorWeightData()}}, can only be saved using \code{\link[=saveCloneCensorWeightData]{saveCloneCensorWeightData()}}, and loaded

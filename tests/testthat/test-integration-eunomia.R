@@ -22,6 +22,10 @@ library(testthat)
 # the bootstrap driver, which first runs the whole analysis on the full data, gives the same estimates from
 # it. Rerun estimates are compared to 1e-12 (relative), allowing for the order of floating-point sums in
 # multithreaded DuckDB queries. Runtime is about 50 s, mostly the fixed cost of each bootstrap replicate.
+#
+# The extraction also has time-varying covariates from both sources (a custom covariate and
+# FeatureExtraction's temporal sequence, plan T15), which the analyses above do not use, and one analysis
+# uses them: plumbing only, because everyone starts on day 0, when the lagged covariates are 0.
 
 skip_on_cran()
 skip_if_not_installed("Eunomia")
@@ -59,6 +63,18 @@ test_that("The Eunomia NSAID design runs end to end and reproduces on rerun", {
           useDemographicsGender = TRUE,
           useDemographicsAgeGroup = TRUE,
           endDays = -1
+        ),
+        timeVaryingCovariateSettings = createTimeVaryingCovariateSettings(
+          covariates = list(createTimeVaryingCovariate(1, "Acute bronchitis", domain = "condition", conceptIds = 260139)),
+          temporalCovariateSettings = FeatureExtraction::createTemporalSequenceCovariateSettings(
+            useConditionOccurrence = TRUE,
+            timePart = "day",
+            timeInterval = 1,
+            sequenceStartDay = 0,
+            sequenceEndDay = max(horizons),
+            includedCovariateConceptIds = c(260139, 28060)
+          ),
+          endDay = max(horizons)
         )
       )
     )))
@@ -70,6 +86,9 @@ test_that("The Eunomia NSAID design runs end to end and reproduces on rerun", {
   expect_equal(attr(data, "metaData")$treatmentIds, c(treatment = 1, comparatorTreatment = 2))
   nCohort <- dplyr::pull(dplyr::count(data$cohorts))
   expect_gt(nCohort, 1000)
+  timeVaryingRef <- dplyr::collect(data$timeVaryingCovariateRef)
+  expect_setequal(timeVaryingRef$source, c("custom", "featureExtraction"))
+  expect_gt(dplyr::pull(dplyr::count(data$timeVaryingCovariates)), 0)
 
   # Study population and clones -------------------------------------------------------------------
   createStudyPopulationArgs <- CohortMethod::createCreateStudyPopulationArgs(
@@ -185,7 +204,7 @@ test_that("The Eunomia NSAID design runs end to end and reproduces on rerun", {
   # A second extraction gives the same data:
   rerunData <- extract()
   on.exit(close(rerunData), add = TRUE)
-  for (table in c("cohorts", "outcomes", "treatments", "covariates", "covariateRef")) {
+  for (table in c("cohorts", "outcomes", "treatments", "covariates", "covariateRef", "timeVaryingCovariates", "timeVaryingCovariateRef")) {
     expect_equal(sortExtractionRows(dplyr::collect(rerunData[[table]])), sortExtractionRows(dplyr::collect(data[[table]])), info = table)
   }
   # The bootstrap driver runs the whole analysis on the full (re-extracted) data first: a rerun of every
@@ -219,4 +238,20 @@ test_that("The Eunomia NSAID design runs end to end and reproduces on rerun", {
   expect_equal(bootstrap$estimates$estimate, cox$estimates$estimate, tolerance = 1e-12)
   expect_equal(bootstrap$coefficients, cox$coefficients, tolerance = 1e-12)
   expect_identical(bootstrap$counts, cox$counts)
+
+  # An analysis with the time-varying covariates (the binary model at day 30 warns that it keeps the
+  # baseline covariates):
+  timeVaryingModels <- withCallingHandlers(
+    suppressMessages(fitCensoringModels(clones, data, createFitCensoringModelsArgs(prior = Cyclops::createPrior("none"), useTimeVaryingCovariates = TRUE))),
+    warning = function(w) {
+      if (grepl("are not adjusted for time-varying covariates", conditionMessage(w), fixed = TRUE)) {
+        invokeRestart("muffleWarning")
+      }
+    }
+  )
+  expect_false(is.null(timeVaryingModels[[2]]$timeVarying))
+  timeVaryingWeighted <- suppressMessages(computeCensoringWeights(clones, timeVaryingModels, computeWeightsArgs))
+  on.exit(close(timeVaryingWeighted), add = TRUE)
+  timeVaryingKm <- suppressMessages(fitOutcomeModel(timeVaryingWeighted, createFitOutcomeModelArgs(modelType = "km", horizons = horizons)))
+  expect_true(all(is.finite(timeVaryingKm$estimates$estimate)))
 })

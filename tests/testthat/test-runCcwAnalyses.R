@@ -48,10 +48,15 @@ orchestrationAnalysis <- function(analysisId,
                                     useDemographicsGender = TRUE,
                                     useDemographicsAgeGroup = TRUE,
                                     endDays = -1
-                                  )) {
+                                  ),
+                                  computeCovariateBalanceArgs = CohortMethod::createComputeCovariateBalanceArgs(),
+                                  timeVaryingCovariateSettings = NULL) {
   return(createCcwAnalysis(
     analysisId = analysisId,
-    getDbCloneCensorWeightDataArgs = createGetDbCloneCensorWeightDataArgs(covariateSettings = covariateSettings),
+    getDbCloneCensorWeightDataArgs = createGetDbCloneCensorWeightDataArgs(
+      covariateSettings = covariateSettings,
+      timeVaryingCovariateSettings = timeVaryingCovariateSettings
+    ),
     createStudyPopulationArgs = CohortMethod::createCreateStudyPopulationArgs(
       removeSubjectsWithPriorOutcome = TRUE,
       riskWindowEnd = 365,
@@ -60,7 +65,7 @@ orchestrationAnalysis <- function(analysisId,
     createClonesArgs = createCreateClonesArgs(strategies = strategies, sameDayOrdering = sameDayOrdering, competingEvents = competingEvents),
     fitCensoringModelsArgs = fitCensoringModelsArgs,
     computeWeightsArgs = computeWeightsArgs,
-    computeCovariateBalanceArgs = CohortMethod::createComputeCovariateBalanceArgs(),
+    computeCovariateBalanceArgs = computeCovariateBalanceArgs,
     fitOutcomeModelArgs = fitOutcomeModelArgs
   ))
 }
@@ -139,6 +144,14 @@ test_that("The reference table shares files between analyses with the same setti
   expect_equal(row(1, 102)$censoringModelFile, "CensModel_l1_s2_m1_t4_tr1_c2_o102.rds")
   expect_equal(row(1, 101)$balanceFile, "")
   expect_equal(row(1, 3)$balanceFile, "Balance_l1_s1_m1_w1_b1_t4_tr1_c2_o3.rds")
+  # The time-varying balance likewise (the export reads only that of the outcomes of interest):
+  specifications$ccwAnalysisList[[7]] <- orchestrationAnalysis(7, list(initiate30, notInitiate30),
+    timeVaryingCovariateSettings = createTimeVaryingCovariateSettings(covariates = list(createTimeVaryingCovariate(1, "Acute bronchitis", domain = "condition", conceptIds = 260139)))
+  )
+  referenceTable <- .createCcwReferenceTable(specifications, outputFolder)
+  expect_equal(row(7, 3)$timeVaryingBalanceFile, sub("^CensModel_", "TvBalance_", row(7, 3)$censoringModelFile))
+  expect_equal(row(7, 101)$timeVaryingBalanceFile, "")
+  expect_equal(row(1, 3)$timeVaryingBalanceFile, "")
 })
 
 # Summary ----------------------------------------------------------------------------------------
@@ -450,7 +463,12 @@ estimateColumns <- c(
 bootstrapReplicates <- testConfigurations(2, 1)
 mainAnalyses <- list(
   orchestrationAnalysis(1, list(initiate30, notInitiate30)),
-  orchestrationAnalysis(2, list(initiate30, notInitiate30), fitOutcomeModelArgs = createFitOutcomeModelArgs(modelType = "km", horizons = 365)),
+  # Analysis 2 has other strategy labels, which the censoring models do not depend on (it shares their
+  # file with analysis 1):
+  orchestrationAnalysis(2, list(
+    createTreatmentStrategy(1, "Start", "initiateWithin", graceEnd = 30),
+    createTreatmentStrategy(2, "Defer", "notInitiateWithin", graceEnd = 30)
+  ), fitOutcomeModelArgs = createFitOutcomeModelArgs(modelType = "km", horizons = 365)),
   orchestrationAnalysis(3, list(initiate30, neverInitiate)),
   orchestrationAnalysis(4, list(initiate30, notInitiate30), fitOutcomeModelArgs = createFitOutcomeModelArgs(
     modelType = "km",
@@ -544,6 +562,10 @@ test_that("runCcwAnalyses runs several analyses on Eunomia and fits a shared cen
   expect_s3_class(outcomeModel, "CcwOutcomeModel")
   expect_s3_class(outcomeModel$diagnostics$weightSummary, "CcwWeightSummary")
   expect_s3_class(outcomeModel$diagnostics$positivity, "CcwPositivity")
+  # The positivity of a shared censoring-model file has the labels of each analysis' strategies:
+  expect_equal(attr(outcomeModel$diagnostics$positivity, "strategyLabels"), c("Celecoxib within 30 days", "No celecoxib within 30 days"))
+  relabeledModel <- readRDS(file.path(mainFolder, referenceTable$outcomeModelFile[referenceTable$analysisId == 2]))
+  expect_equal(attr(relabeledModel$diagnostics$positivity, "strategyLabels"), c("Start", "Defer"))
   expect_true(nrow(outcomeModel$curves) > 0)
   negativeControlModel <- readRDS(file.path(mainFolder, referenceTable$outcomeModelFile[referenceTable$analysisId == 1 & referenceTable$outcomeId == 101]))
   expect_null(negativeControlModel$diagnostics$weightSummary)
@@ -850,3 +872,109 @@ test_that("A multi-threaded run gives the results of a single-threaded one", {
   expect_equal(getResultsSummary(threadedFolder), getResultsSummary(smallFolder), tolerance = 1e-10)
   expect_equal(getDiagnosticsSummary(threadedFolder), getDiagnosticsSummary(smallFolder), tolerance = 1e-10)
 })
+
+# Time-varying covariates (plan T12) --------------------------------------------------------------------
+
+# Two analyses that differ only in useTimeVaryingCovariates, both with postGraceModel = "binary" and
+# graceRegime set, so that their binary models at day 30 keep the baseline covariates and are shared. In
+# Eunomia everyone starts on day 0, where the lagged covariate is 0, so this checks the runner and the
+# export, not the models.
+timeVaryingAnalysis <- function(analysisId, ...) {
+  return(orchestrationAnalysis(
+    analysisId,
+    list(initiate30, notInitiate30),
+    fitOutcomeModelArgs = createFitOutcomeModelArgs(modelType = "km", horizons = 365),
+    fitCensoringModelsArgs = createFitCensoringModelsArgs(
+      prior = Cyclops::createPrior("laplace", exclude = c(0), variance = 1),
+      postGraceModel = "binary",
+      graceRegime = "binaryAtG",
+      ...
+    ),
+    computeCovariateBalanceArgs = NULL,
+    timeVaryingCovariateSettings = createTimeVaryingCovariateSettings(
+      covariates = list(createTimeVaryingCovariate(1, "Acute bronchitis", domain = "condition", conceptIds = 260139))
+    )
+  ))
+}
+# The binary models at day 30 of analysis 2 warn that they keep the baseline covariates.
+runTimeVarying <- function(outputFolder, offAnalysis) {
+  specifications <- createCcwAnalysesSpecifications(
+    ccwAnalysisList = list(offAnalysis, timeVaryingAnalysis(2, useTimeVaryingCovariates = TRUE)),
+    targetTreatmentOutcomesList = list(createTargetTreatmentOutcomes(4, 1, 2, outcomes = list(CohortMethod::createOutcome(3), negativeControls[[1]])))
+  )
+  return(withCallingHandlers(
+    runQuietly(outputFolder = outputFolder, ccwAnalysesSpecifications = specifications),
+    warning = function(w) {
+      if (grepl("are not adjusted for time-varying covariates", conditionMessage(w), fixed = TRUE)) {
+        invokeRestart("muffleWarning")
+      }
+    }
+  ))
+}
+timeVaryingFolder <- tempfile()
+timeVaryingRun <- runTimeVarying(timeVaryingFolder, timeVaryingAnalysis(1, useTimeVaryingCovariates = FALSE))
+
+test_that("Analyses with and without time-varying covariates share the data and binary model, positivity is computed once per censoring-model file, and the export has the covariates", {
+  referenceTable <- timeVaryingRun$referenceTable
+  expect_equal(unique(referenceTable$ccwDataFile), "CcwData_l1_t4_tr1_c2.zip")
+  censoringMessages <- stageMessages(timeVaryingRun$messages, "Fitting censoring models")
+  expect_equal(sum(grepl("^Fitting binary censoring model", censoringMessages)), 1)
+  expect_equal(sum(grepl("^Reusing the fitted binary censoring model", censoringMessages)), 1)
+  expect_equal(sum(grepl("^Fitting logistic initiation hazard model", censoringMessages)), 2)
+
+  # The positivity of each censoring-model file is that of every outcome's model, and of its clones:
+  censoringModelFiles <- unique(referenceTable$censoringModelFile)
+  expect_length(censoringModelFiles, 2)
+  for (file in censoringModelFiles) {
+    positivity <- readRDS(file.path(timeVaryingFolder, .positivityFile(file)))
+    for (outcomeModelFile in referenceTable$outcomeModelFile[referenceTable$censoringModelFile == file]) {
+      expect_identical(readRDS(file.path(timeVaryingFolder, outcomeModelFile))$diagnostics$positivity, positivity)
+    }
+  }
+  data <- loadCloneCensorWeightData(file.path(timeVaryingFolder, referenceTable$ccwDataFile[1]))
+  on.exit(close(data))
+  analysis <- timeVaryingAnalysis(2, useTimeVaryingCovariates = TRUE)
+  population <- suppressMessages(createStudyPopulation(data, outcomeId = 101, createStudyPopulationArgs = analysis$createStudyPopulationArgs))
+  clones <- suppressMessages(createClones(population, data, analysis$createClonesArgs))
+  on.exit(close(clones), add = TRUE)
+  file <- referenceTable$censoringModelFile[referenceTable$analysisId == 2][1]
+  expect_identical(
+    computePositivity(clones, readRDS(file.path(timeVaryingFolder, file)), threshold = createCcwDiagnosticThresholds()$positivityThreshold),
+    readRDS(file.path(timeVaryingFolder, .positivityFile(file)))
+  )
+
+  # The time-varying covariate (ID 1 * 1000 + 950) is a covariate of both analyses, and its balance across
+  # each day's decision of the hazard models of both is exported for the outcome of interest:
+  exportFolder <- file.path(timeVaryingFolder, "export")
+  utils::capture.output(suppressMessages(exportToCsv(timeVaryingFolder, exportFolder = exportFolder, databaseId = "Eunomia")))
+  readExported <- function(tableName) readr::read_csv(file.path(exportFolder, paste0(tableName, ".csv")), col_types = readr::cols())
+  covariates <- readExported("ccw_covariate")
+  expect_equal(sort(covariates$analysis_id[covariates$covariate_id == 1950]), c(1, 2))
+  balance <- readExported("ccw_time_varying_balance")
+  expect_setequal(unique(balance$analysis_id), c(1, 2))
+  expect_equal(unique(balance$outcome_id), 3)
+  expect_equal(unique(balance$strategy_id), 2)
+  expect_equal(unique(balance$covariate_id), 1950)
+})
+
+test_that("A run with time-varying covariates resumes when the off analysis has the default instead of useTimeVaryingCovariates = FALSE, and recomputes deleted diagnostics without refitting", {
+  # The off analysis was saved with useTimeVaryingCovariates = FALSE and is rerun with the default: the two
+  # resume each other. (That the stored form is that of earlier versions is checked by plan T1, in
+  # test-foundation-settingsObjects.R.)
+  offAnalysis <- timeVaryingAnalysis(1)
+  rerun <- runTimeVarying(timeVaryingFolder, offAnalysis)
+  expect_false(any(grepl("have changed", rerun$messages)))
+  expect_false(any(grepl("^\\*\\*\\*", rerun$messages)))
+
+  file <- timeVaryingRun$referenceTable$censoringModelFile[timeVaryingRun$referenceTable$analysisId == 2][1]
+  diagnosticsFiles <- file.path(timeVaryingFolder, c(.positivityFile(file), .timeVaryingBalanceFile(file)))
+  saved <- lapply(diagnosticsFiles, readRDS)
+  unlink(diagnosticsFiles)
+  rerun <- runTimeVarying(timeVaryingFolder, offAnalysis)
+  expect_true(any(grepl("Fitting censoring models", rerun$messages)))
+  expect_false(any(grepl("^Fitting|^Reusing", stageMessages(rerun$messages, "Fitting censoring models"))))
+  expect_false(any(grepl("Fitting outcome models|Summarizing", rerun$messages)))
+  expect_identical(readRDS(diagnosticsFiles[1]), saved[[1]])
+  expect_equal(readRDS(diagnosticsFiles[2]), saved[[2]], tolerance = 1e-10)
+})
+unlink(timeVaryingFolder, recursive = TRUE)

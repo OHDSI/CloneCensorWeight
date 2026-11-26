@@ -328,6 +328,87 @@ knitr::include_graphics(file.path(dataFolder, "positivity.png"))
 
 In these data the predicted probabilities stay well away from 0 and 1, so every person can follow either strategy.
 
+# Time-varying covariates
+
+The censoring models above use the covariates recorded before the AMI only. A confounder that changes after the AMI is missed: heart failure that starts on day 3, for example, makes a metoprolol start less likely and death more likely, and the clones of "no metoprolol within 7 days" that remain are then sicker than those censored. Censoring models with the covariates' values on each day remove that bias (Cain et al. 2010), and the estimand stays the same: the risk under each strategy in everyone eligible at the AMI. The rest of this vignette uses the models above, without them; this section shows how to add them. (Its code was not run on these data.)
+
+## Extracting time-varying covariates
+
+`createTimeVaryingCovariateSettings()` has two sources, which can be combined: a short custom list of covariates built by `createTimeVaryingCovariate()`, each a concept set (or a cohort) with one of five transforms, and FeatureExtraction's temporal-sequence covariates, restricted to chosen concepts. They are added to the extraction settings:
+
+```{r eval=FALSE}
+timeVaryingCovariateSettings <- createTimeVaryingCovariateSettings(
+  covariates = list(
+    createTimeVaryingCovariate(1, "Heart failure", domain = "condition", conceptIds = 316139),
+    createTimeVaryingCovariate(2, "Inpatient stay", domain = "visit", conceptIds = c(9201, 262),
+                               transform = "current"),
+    createTimeVaryingCovariate(3, "Furosemide in the last 7 days", domain = "drug", conceptIds = 956874,
+                               transform = "withinLast", windowDays = 7),
+    createTimeVaryingCovariate(4, "Last heart rate 100 or more", domain = "measurement",
+                               conceptIds = 3027018, transform = "lastValueInRange",
+                               valueRange = c(100, Inf))
+  ),
+  temporalCovariateSettings = FeatureExtraction::createTemporalSequenceCovariateSettings(
+    useConditionEraStart = TRUE,
+    useDrugEraStart = TRUE,
+    timePart = "day",
+    timeInterval = 1,
+    sequenceStartDay = 0,
+    sequenceEndDay = 90,
+    includedCovariateConceptIds = c(313217, 1309944), # atrial fibrillation, amiodarone
+    addDescendantsToInclude = TRUE
+  ),
+  endDay = 90
+)
+getDbArgs <- createGetDbCloneCensorWeightDataArgs(
+  washoutPeriod = 365,
+  firstOnly = TRUE,
+  priorUseLookback = 99999,
+  removeSubjectsWithPriorTreatment = TRUE,
+  covariateSettings = covariateSettings,
+  timeVaryingCovariateSettings = timeVaryingCovariateSettings
+)
+```
+
+The value of a covariate on day $d$ is its state on day $d - 1$ (`lagDays = 1`): a record dated on day $d$ can follow the treatment decision of that day, such as the visit at which metoprolol is prescribed. The transforms:
+
+- `"everSinceIndex"` (the default): 1 from the day after the first record on or after the AMI. Records before the AMI belong to the baseline covariates.
+- `"withinLast"`: 1 if a record falls in the last `windowDays` days, which can reach before the AMI.
+- `"current"`: 1 while a record's span covers the day (visits, drug exposures with their days' supply, devices), including a record that began before the AMI.
+- `"lastValue"` and `"lastValueInRange"`: the latest value of a measurement or observation (from `lookbackDays = 30` days before the AMI on), or whether it lies in `valueRange`. A raw last value changes on every measured day, which makes the models' data larger; a range changes only when the value crosses it.
+
+The covariate IDs of the custom list are `id * 1000 + 950` (1950 for the first above), and FeatureExtraction's analysis IDs are shifted by 50, so they never equal those of the baseline covariates. The covariates are recorded up to `endDay`; a model whose horizon is later carries the last-value and `"everSinceIndex"` covariates forward, and warns when it uses the others, which are 0 after `endDay`.
+
+## Censoring models with time-varying covariates
+
+`useTimeVaryingCovariates = TRUE` switches them on in the censoring models. The initiation-hazard models then use each covariate's value on each day, as a main effect. With the default `graceRegime = "binaryAtG"`, the binary model at the end of the grace period keeps the baseline covariates, so the risks after day 7 of "metoprolol within 7 days" are not adjusted for them, and `fitCensoringModels()` warns. `graceRegime = "naturalGrace"` adjusts that arm: its binary model on day 7 uses the covariates' values on day 7. To compare the models with and without time-varying covariates, set the regime in both, so that they differ only in the covariates:
+
+```{r eval=FALSE}
+fitCensoringModelsArgs <- createFitCensoringModelsArgs(
+  graceRegime = "naturalGrace",
+  useTimeVaryingCovariates = TRUE
+)
+censoringModels <- fitCensoringModels(clones, cloneCensorWeightData, fitCensoringModelsArgs)
+```
+
+The custom covariates are not penalized (`penalizeCustomTimeVaryingCovariates = FALSE`), and the FeatureExtraction ones are penalized like the baseline covariates. Unpenalized covariates are checked for separation: the non-zero level of a covariate on which nobody starts (a contraindication) gets a hazard of 0, the limit of the fit, and a level on which everyone starts (an indication) stops the fit, since then nobody with it can follow the strategy of not starting. A covariate that every starter has (nobody starts with it zero) also stops the fit: leave it out (`excludeCovariateIds`) or penalize it (`penalizeCustomTimeVaryingCovariates = TRUE`). The pooled logistic models' data grow with the pieces of follow-up on which the covariates are constant; when they would hold more than 1.5 times what the models without time-varying covariates would hold at `maxCohortSizeForFitting` persons (`maxPieceInflation`; there is no budget with `maxCohortSizeForFitting = 0`), the models are fit on a smaller sample, with a message. Cox initiation-hazard models and the stacked-sandwich variance do not yet support time-varying covariates.
+
+Two caveats. The weights correct only the artificial censoring: loss to follow-up that depends on the time-varying covariates stays informative. And the models assume that the covariates' history acts through the values the transforms give: what matters about heart failure must be captured by "ever since the AMI", or by a separate covariate such as "within the last 7 days".
+
+## Diagnostics with time-varying covariates
+
+- `computePositivity()` gives the same quantities as before, with each person's covariates along their path while untreated, and, in its `timeVarying` attribute, the person-intervals and starts of each level of the covariates (a level without starts is a structural zero).
+- `computeCensoringModelCalibration()` adds groupings `"dailyHazard"` (observed and predicted starts by the covariate part of the linear predictor, per band of days) and `"dailyHazardCovariate"` (by level of each time-varying covariate in `strataCovariateIds`).
+- `computeGracePeriodSelection()`, given the data (`cloneCensorWeightData`, which `computeCensoringModelCalibration()` and `computeCcwDiagnostics()` pass), also stratifies the rate ratio by the time-varying part of the hazard model on each day.
+- `computeTimeVaryingBalance()` compares the covariates of the persons at risk of starting on each day and of those who do not start, before and after weighting by the inverse probability of not starting. A correct model balances them:
+
+```{r eval=FALSE}
+balance <- computeTimeVaryingBalance(censoringModels, cloneCensorWeightData)
+balance
+```
+
+- `computeCcwDiagnostics()` and `computeCcwSensitivity()` add the specified analysis with the other value of `useTimeVaryingCovariates`, so the estimates with and without the time-varying covariates can be compared.
+
 # Weights
 
 `computeCensoringWeights()` turns the censoring models into a weight for every day of every clone's follow-up. By default, the weights are stabilized and truncated at their 99th percentile, among the clones whose weights vary (those under follow-up at the end of the grace period); the weights of the outcome models are truncated on their own scale by the same rule (see `createComputeWeightsArgs()` and `createWeightTruncation()`):

@@ -67,7 +67,8 @@ An object of class \code{CcwDiagnostics}: a list with \code{variants} (a tibble 
 \code{specified}; the \code{variant} label names \code{graceRegime} only when a strategy is \code{"initiateWithin"}),
 \code{calibration},
 \code{gracePeriodSelection}, \code{weightSummary}, \code{balance}, \code{positivity}, \code{sensitivity} (\code{NULL} unless
-requested) and \code{thresholds}.
+requested) and \code{thresholds}; with time-varying covariates in the data, also \code{timeVaryingBalance} (see
+details).
 }
 \description{
 Computes, for the specified settings and for the alternative choices of \code{postGraceModel},
@@ -118,6 +119,15 @@ reweight to all persons at day 0, need not balance them, while the \code{"binary
 survivors, do (in the simulation of \code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}, the largest absolute
 standardized difference was 0.27 with \code{"hazard"} and 0.002 with \code{"binary"}, whose risks were the
 biased ones). So when the selection check flags, balance cannot choose \code{postGraceModel}.
+
+When the data have time-varying covariates, the choices above have the specified
+\code{useTimeVaryingCovariates} (those whose censoring models cannot use time-varying covariates, see
+\code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}, are left out when it is \code{TRUE}), and one more choice has the
+specified settings with its other value (not crossed with the others). \code{variants}, \code{calibration},
+\code{positivity} (with its \code{predictions}) then have the column \code{useTimeVaryingCovariates}, the labels name
+it, and the result also holds \code{timeVaryingBalance}: \code{\link[=computeTimeVaryingBalance]{computeTimeVaryingBalance()}} for the specified
+choice and the one with the other value. Strata by time-varying covariates in \code{strataCovariateIds}
+apply to the choices whose hazard models use them.
 
 The printed result flags what exceeds \code{diagnosticThresholds}.
 }

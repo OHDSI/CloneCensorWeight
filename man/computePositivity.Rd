@@ -24,7 +24,9 @@ A tibble of class \code{CcwPositivity} with columns \code{strategyId}, \code{mod
 \code{shareExtreme}, the share whose probability of following the strategy is below \code{threshold}. The
 attribute \code{predictions} holds the predictions (\code{strategyId}, \code{model}, \code{graceRegime}, \code{day}, \code{rowId},
 \code{probability}), and
-\code{strategyLabels} the strategy labels.
+\code{strategyLabels} the strategy labels. With time-varying covariates, the attribute \code{timeVarying} holds
+their levels (\code{strategyId}, \code{model}, \code{graceRegime}, \code{day}, \code{covariateId}, \code{level}, \code{atRisk},
+\code{initiations}, see details).
 }
 \description{
 Summarizes, for each strategy and censoring model, the distribution of the predicted probability of
@@ -51,6 +53,19 @@ from the hazard model of the days before \code{S} (or the hazard model through \
 the probability of following the strategy. With \code{graceRegime = "naturalGrace"} (see
 \code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}) the prediction at \code{G} is the probability of starting on day \code{G} of
 the persons who reach it untreated (binary model fit on them, or \code{1 - S(G | X) / S(G - 1 | X)}).
+
+With time-varying covariates (\code{useTimeVaryingCovariates = TRUE} in \code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}),
+the prediction of a hazard model is the same quantity, \code{1 - S(H)}, with the time-varying part of the
+linear predictor along each person's path up to their last day at risk, held at its value of that day
+after it: only covariates recorded while the person was untreated are used, so the predictions are
+comparable to those without time-varying covariates. (The weights that clones actually receive are
+those of \code{\link[=computeWeightSummary]{computeWeightSummary()}}.) The natural-grace binary model at \code{G} uses the covariates' value on
+day \code{G}. The attribute \code{timeVarying} then holds, per model that uses them and per time-varying
+covariate and level (\code{"zero"}, \code{"nonZero"}), the person-intervals (hazard model) or persons (binary
+model at \code{G}) of its fit (\code{atRisk}) and their \code{initiations}: a non-zero level without initiations is a
+structural zero of the hazard model (its hazard is 0, a weight factor of 1; a zero level without
+initiations stops the fit, see \code{\link[=fitCensoringModels]{fitCensoringModels()}}), and in the binary model at \code{G} a level without
+starters leaves its persons without clones that represent them after \code{G}.
 }
 \examples{
 # Simulated data, its study population, and the clones of two strategies:

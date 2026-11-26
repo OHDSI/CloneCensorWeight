@@ -230,6 +230,11 @@
   if (model$modelType == "cox") {
     stop(sprintf("varianceEstimator = \"stackedSandwich\" does not yet support the Cox censoring model (hazardModelType = \"cox\", strategy %d)", strategyId))
   }
+  # The blocks take every parameter value on row (i, l) as x[i, a] * timeFunctions[l, t], which time-varying
+  # covariates, whose values change over a person's intervals, are not (plan section 8):
+  if (!is.null(model$timeVarying)) {
+    stop(sprintf("varianceEstimator = \"stackedSandwich\" does not yet support time-varying covariates (the %s of strategy %d uses them): use varianceEstimator = \"bootstrap\"", label, strategyId))
+  }
   columns <- c("personSeqId", "y", "inFit", if (model$modelType == "logistic") "lastDay")
   if (!all(columns %in% colnames(model$predictions))) {
     stop(sprintf("The %s of strategy %d was fit by an earlier version: refit the censoring models with this version to use varianceEstimator = \"stackedSandwich\"", label, strategyId))

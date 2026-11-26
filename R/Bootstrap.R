@@ -36,9 +36,10 @@
 #'   are computed from them, and the outcome model is fit with each clone's weight times its person's
 #'   count. With `bootstrapArgs$warmStart = TRUE` (the default) the refits start from the coefficients
 #'   of the full-data censoring models.
-#' - `"copy"`: a new [CloneCensorWeightData] holds each drawn person as many times as drawn, every copy
-#'   with its own row IDs and `personSeqId`, so copies are distinct persons in every step of the
-#'   analysis, which is repeated from the study population on.
+#' - `"copy"`: a new [CloneCensorWeightData] holds each drawn person as many times as drawn (with the
+#'   outcomes, treatments, covariates and time-varying covariates of its rows), every copy with its own
+#'   row IDs and `personSeqId`, so copies are distinct persons in every step of the analysis, which is
+#'   repeated from the study population on.
 #'
 #' Every step of the reweight bootstrap counts a person as many times as its copies would count, so the
 #' two give the same replicates (to the convergence tolerance of the fits) with the same counts,
@@ -692,13 +693,16 @@ bootstrapCcwAnalysis <- function(cloneCensorWeightData,
 
 # A new CloneCensorWeightData in which the person with personSeqIds[i] appears counts[i] times, each
 # copy with new personSeqIds (numbered by person and copy) and row IDs (numbered by copy and source
-# row), and the outcomes, treatments and covariates of its rows. The caller closes it.
+# row), and the outcomes, treatments, covariates and time-varying covariates (when the data have them)
+# of its rows. The caller closes it.
 .resampleCloneCensorWeightData <- function(cloneCensorWeightData, personSeqIds, counts) {
   drawn <- counts > 0
   resampled <- Andromeda::andromeda(
     copies = tibble(personSeqId = as.integer(personSeqIds[drawn]), copies = as.integer(counts[drawn]))
   )
-  for (table in c("cohorts", "outcomes", "treatments", "covariates")) {
+  timeVarying <- "timeVaryingCovariates" %in% names(cloneCensorWeightData)
+  rowTables <- c("outcomes", "treatments", "covariates", if (timeVarying) "timeVaryingCovariates")
+  for (table in c("cohorts", rowTables)) {
     resampled[[paste0("source", table)]] <- cloneCensorWeightData[[table]]
   }
   .andromedaExecute(resampled, "
@@ -728,7 +732,7 @@ bootstrapCcwAnalysis <- function(cloneCensorWeightData,
     INNER JOIN rowIdMap
       ON sourceCohorts.rowId = rowIdMap.rowId
     ORDER BY rowIdMap.newRowId;")
-  for (table in c("outcomes", "treatments", "covariates")) {
+  for (table in rowTables) {
     .andromedaExecute(resampled, sprintf("
       CREATE TABLE %1$s AS
       SELECT rowIdMap.newRowId AS rowId,
@@ -738,11 +742,15 @@ bootstrapCcwAnalysis <- function(cloneCensorWeightData,
         ON source%1$s.rowId = rowIdMap.rowId
       ORDER BY rowIdMap.newRowId;", table))
   }
-  for (table in c("copies", "personCopies", "rowIdMap", "sourcecohorts", "sourceoutcomes", "sourcetreatments", "sourcecovariates")) {
+  for (table in c("copies", "personCopies", "rowIdMap", paste0("source", c("cohorts", rowTables)))) {
     .andromedaExecute(resampled, sprintf("DROP TABLE %s;", table))
   }
   resampled$covariateRef <- cloneCensorWeightData$covariateRef
   resampled$analysisRef <- cloneCensorWeightData$analysisRef
+  if (timeVarying) {
+    resampled$timeVaryingCovariateRef <- cloneCensorWeightData$timeVaryingCovariateRef
+    resampled$timeVaryingAnalysisRef <- cloneCensorWeightData$timeVaryingAnalysisRef
+  }
 
   metaData <- attr(cloneCensorWeightData, "metaData")
   metaData$populationSize <- .andromedaSql(resampled, "SELECT COUNT(*) AS n FROM cohorts;")$n

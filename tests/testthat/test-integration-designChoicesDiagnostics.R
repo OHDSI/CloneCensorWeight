@@ -308,3 +308,51 @@ test_that("The fits of the Cox hazard model are shared between settings of the p
   )
   expect_false(identical(key(covariateTimeInteraction = "none"), key(covariateTimeInteraction = "none", timeBasis = createTimeBasis(intervalLength = 7))))
 })
+
+test_that("With time-varying covariates in the data, computeCcwDiagnostics adds the choice with the other value of useTimeVaryingCovariates (plan T10)", {
+  # Two initiateWithin strategies with natural grace; 21-day intervals leave out initiateWithinModel =
+  # "hazard" with natural grace (.checkInitiateWithinHazardGrid()), so that few choices are compared:
+  fixture <- m5TvClones(list(
+    createTreatmentStrategy(1, "Initiate within 7 days", "initiateWithin", graceEnd = 7),
+    createTreatmentStrategy(2, "Initiate within 14 days", "initiateWithin", graceEnd = 14)
+  ))
+  on.exit({
+    close(fixture$clones)
+    close(fixture$data)
+  })
+  args <- designArgs(graceRegime = "naturalGrace", timeBasis = createTimeBasis(intervalLength = 21), useTimeVaryingCovariates = TRUE)
+  # (Nobody with the onset starts on day 7 or day 14, which the warnings say.)
+  models <- suppressWarnings(suppressMessages(fitCensoringModels(fixture$clones, fixture$data, args)))
+  diagnostics <- suppressWarnings(suppressMessages(computeCcwDiagnostics(fixture$clones, fixture$data, args, numberOfGroups = 3, censoringModels = models)))
+  # initiateWithinModel = "hazard" with graceRegime = "binaryAtG", which the grid allows, cannot use the
+  # time-varying covariates, so it is left out; the last choice is the specified one with them off:
+  variants <- diagnostics$variants
+  expect_equal(colnames(variants), c("variant", "postGraceModel", "covariateTimeInteraction", "initiateWithinModel", "graceRegime", "useTimeVaryingCovariates", "specified"))
+  expect_equal(variants$initiateWithinModel, rep("binary", 3))
+  expect_equal(variants$graceRegime, c("naturalGrace", "binaryAtG", "naturalGrace"))
+  expect_equal(variants$useTimeVaryingCovariates, c(TRUE, TRUE, FALSE))
+  expect_equal(variants$specified, c(TRUE, FALSE, FALSE))
+  expect_match(variants$variant[3], "graceRegime = naturalGrace, useTimeVaryingCovariates = FALSE$")
+  # Calibration and positivity rows for both values of the switch:
+  overall <- diagnostics$calibration[diagnostics$calibration$grouping == "overall", ]
+  expect_equal(
+    paste(overall$strategyId, overall$graceRegime, overall$useTimeVaryingCovariates),
+    c("1 naturalGrace TRUE", "2 naturalGrace TRUE", "1 binaryAtG TRUE", "2 binaryAtG TRUE", "1 naturalGrace FALSE", "2 naturalGrace FALSE")
+  )
+  positivity <- diagnostics$positivity
+  expect_equal(
+    paste(positivity$strategyId, positivity$graceRegime, positivity$useTimeVaryingCovariates),
+    c("1 naturalGrace TRUE", "1 binaryAtG TRUE", "1 naturalGrace FALSE", "2 naturalGrace TRUE", "2 binaryAtG TRUE", "2 naturalGrace FALSE")
+  )
+  expect_setequal(attr(positivity, "predictions")$useTimeVaryingCovariates, c(TRUE, FALSE))
+  # The time-varying balance of the specified choice is that of the models given:
+  balance <- diagnostics$timeVaryingBalance
+  expect_equal(unique(balance$useTimeVaryingCovariates), c(TRUE, FALSE))
+  plain <- function(x) {
+    x <- as.data.frame(x)
+    attr(x, "strategyLabels") <- NULL
+    return(x)
+  }
+  expect_equal(plain(balance[balance$useTimeVaryingCovariates, -1]), plain(computeTimeVaryingBalance(models, fixture$data)))
+  expect_output(print(diagnostics), "Time-varying covariates, largest absolute standardized difference")
+})

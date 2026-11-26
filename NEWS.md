@@ -2,6 +2,62 @@
 
 * Initial development
 
+* Time-varying covariates in the censoring models (an option; off by default). They adjust the weights
+  for confounders that change after day 0, such as an onset of heart failure that makes a start less
+  likely and the outcome more likely (Cain et al. 2010).
+  - **Sources.** `createGetDbCloneCensorWeightDataArgs(timeVaryingCovariateSettings = )` with
+    `createTimeVaryingCovariateSettings()`: a short custom list of `createTimeVaryingCovariate()` (a
+    concept set or a cohort, with the transforms `"everSinceIndex"` (default), `"withinLast"`,
+    `"current"`, `"lastValue"` and `"lastValueInRange"`), and FeatureExtraction temporal-sequence
+    covariates (`temporalCovariateSettings`, restricted to chosen concepts unless
+    `allowUnrestrictedTemporalCovariates = TRUE`). They are stored as intervals of constant value in the
+    optional tables `timeVaryingCovariates`, `timeVaryingCovariateRef` and `timeVaryingAnalysisRef`, up to
+    `endDay = 365`, with the value on day `d` taken from the records through day `d - lagDays`
+    (`lagDays = 1`); `fitCensoringModels()` warns when a model's horizon is after `endDay`, after which no
+    record is used (`"current"` and `"withinLast"` covariates are 0, the others keep their value of day
+    `endDay`). Custom covariate IDs are `id * 1000 + analysisId` (`analysisId = 950`), and
+    FeatureExtraction's analysis IDs are shifted by 50, so they never equal a baseline covariate ID.
+    `covariateSettings` with FeatureExtraction's `temporal` or `temporalSequence` now stops, pointing to
+    these settings (they failed late or duplicated rows before).
+  - **Models.** `createFitCensoringModelsArgs(useTimeVaryingCovariates = TRUE)`: the pooled logistic
+    initiation hazard models use the covariates' value on each day as main effects (engine `"plr"`
+    splits each person into pieces on which they are constant; `"lr"` joins them to the
+    person-intervals), and the binary model at `G` of `graceRegime = "naturalGrace"` their value on day
+    `G`. The other binary models keep the baseline covariates, with a warning for the risks after `G`
+    they leave unadjusted; numerators never use them. Custom covariates are unpenalized
+    (`penalizeCustomTimeVaryingCovariates = FALSE`) and checked for separation (a non-zero level
+    without initiations is a structural zero; a level without non-initiations, or a zero level without
+    initiations, stops, and so does, with the indicator time basis, a binary covariate separated within
+    its intervals; a separation of a fit sample that the whole risk set does not show refits on the
+    whole risk set, or stops); FeatureExtraction ones are penalized like the baseline covariates. A fit
+    budget (`maxPieceInflation = 1.5`, `pieceInflationAction = "reduceSample"`, or `"stop"`) keeps a
+    fit's Cyclops data within 1.5 times what the fit without them would hold at
+    `maxCohortSizeForFitting`. Cox initiation hazard models,
+    `initiateWithinModel = "hazard"` with `graceRegime = "binaryAtG"`, and
+    `varianceEstimator = "stackedSandwich"` stop with the switch on.
+  - **Weights and diagnostics.** The weights follow each person's path of covariates. `computePositivity()`
+    keeps its meaning (the covariates are held after the last day at risk), calibration gains
+    `"dailyHazard"` groupings, the grace-period selection check is stratified by the covariates' values
+    of each day (`computeGracePeriodSelection(cloneCensorWeightData =)`), `computeCcwDiagnostics()` and
+    `computeCcwSensitivity()` add the switch's other value, and the new
+    `computeTimeVaryingBalance()` compares the covariates of the persons at risk and the followers of each
+    day's censoring decision, before and after weighting. `simulateCloneCensorWeightData(timeVaryingConfounder
+    = )` simulates a confounder with feedback, and `computeTrueRisks()` its true risks.
+  - **Runner and export.** `runCcwAnalyses()` computes the positivity once per censoring-model file
+    (`Positivity_` files, which the outcome models of every outcome read; the values are those it
+    computed per outcome before) and, for data with time-varying covariates, `computeTimeVaryingBalance()`
+    (`TvBalance_` files). `exportToCsv()` adds the time-varying covariates to `ccw_covariate` and
+    `ccw_covariate_analysis` and their coefficients to `ccw_censoring_model` (a structural zero has a null
+    `coefficient`, which is therefore no longer required), and writes the new table
+    `ccw_time_varying_balance` (outcomes of interest; counts and means subject to `minCellCount`, and
+    the means of a group in which fewer than `minCellCount` persons have the covariate non-zero censored
+    too, as one person can carry a mean over person-days; header-only without time-varying covariates,
+    as in `inst/Results_Eunomia.zip`, to which the header-only file was added).
+  - **Off.** With the defaults (`timeVaryingCovariateSettings = NULL`, `useTimeVaryingCovariates =
+    FALSE`, stored as `NULL`), the settings' JSON, the fit keys, models, weights, diagnostics and every
+    exported row are unchanged; `runCcwAnalyses()` resumes from earlier outputs, computing only the
+    missing `Positivity_` files.
+
 * `computeCcwDiagnostics()`, `computeCcwSensitivity()` and `runCcwAnalyses()` fit once, for every
   `covariateTimeInteraction` setting that gives it, a pooled logistic initiation hazard model whose
   interaction columns are all left out (for example `"day0"` and `"interval"` with 7-day intervals and a

@@ -23,7 +23,10 @@ Plots, per strategy with a grace period, the observed share of persons who start
 by the end of the grace period against the mean predicted probability, per group of the
 prediction, for each censoring model (each hazard model fit, for example with and without
 covariate-by-time interactions, gets its own line). Points on the dashed diagonal are well
-calibrated. Requires the \code{ggplot2} package.
+calibrated. Requires the \code{ggplot2} package. Stops when the calibration has no such rows: no strategy
+has a grace period, or the initiation hazard models use time-varying covariates and the grace regime
+is not \code{"naturalGrace"} (the rows at \code{G} of such models are not defined, see
+\code{\link[=computeCensoringModelCalibration]{computeCensoringModelCalibration()}}).
 }
 \examples{
 calibration <- data.frame(

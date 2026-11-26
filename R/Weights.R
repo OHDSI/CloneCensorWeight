@@ -43,6 +43,15 @@
 #'   the two agree).
 #' - `"neverInitiate"`: `W(d) = 1 / S(d - 1 | X)`.
 #'
+#' With time-varying covariates (`useTimeVaryingCovariates = TRUE` in [createFitCensoringModelsArgs()]),
+#' `S(d | X)` of an initiation hazard model is the probability of not initiating on days `0..d` along
+#' the person's own path: the product over the intervals `k` that end by day `d` of
+#' `1 - expit(baseline(k) + X beta + L(k) gamma)`, where `L(k)` holds the time-varying covariates' values
+#' on the first day of interval `k`. A time-varying covariate with no initiations at its non-zero level
+#' (a structural zero, see [fitCensoringModels()]) gives a factor of 1 where it is non-zero. The weights
+#' read `S` only up to the person's last day at risk, so they use time-varying covariates recorded
+#' before the person started.
+#'
 #' With `"deviationFirst"`, `S(d | X)` is used in place of `S(d - 1 | X)`, and the `"initiateWithin"`
 #' weight is `1 / pi(X)` from day `G` on (and the `"notInitiateWithin"` weight `1 / (1 - pi(X))` from
 #' day `G` on, with `postGraceModel = "binary"`). A clone that deviates on day `d` then does so before
@@ -178,7 +187,7 @@ computeCensoringWeights <- function(clones,
   weightedClones <- .copyCcwClones(clones)
   completed <- FALSE
   on.exit(if (completed) .dropTables(weightedClones, "ccwW") else close(weightedClones), add = TRUE)
-  .writeModelTables(weightedClones, censoringModels)
+  timeVarying <- .writeModelTables(weightedClones, censoringModels)
   deviationFirst <- metaData$sameDayOrdering == "deviationFirst"
   offset <- if (deviationFirst) 0L else 1L
 
@@ -272,7 +281,7 @@ computeCensoringWeights <- function(clones,
       ON ccwWClones.strategyId = ccwWParams.strategyId;", .evalDaySql("ccwWCuts.cutTime + ccwWClones.riskStart - 1", offset)))
 
   .checkPredictionsExist(weightedClones, "ccwWSegments")
-  .computeSurvival(weightedClones, "ccwWSegments")
+  .computeSurvival(weightedClones, "ccwWSegments", timeVarying)
 
   # The numerator and the weight on the other scale are stored whether or not the weights are
   # stabilized, so the outcome models can use either weight (Phase1Contracts sections 11.1 and 12.2):
@@ -445,7 +454,11 @@ computeCensoringWeights <- function(clones,
 }
 
 # Writes the per-strategy model parameters, per-person predictions, and baseline tables into the
-# clones Andromeda.
+# clones Andromeda. Only when a logistic hazard model uses time-varying covariates (its `timeVarying`
+# element), also ccwWTimeVarying (strategyId, rowId, fromK, toK, value: the time-varying part of the
+# linear predictor on the person's intervals fromK..toK, from the model's non-overlapping episodes) and
+# ccwWLastIntervals (strategyId, rowId, lastInterval: the person's last interval at risk, beyond which the
+# model does not know the time-varying part). Returns (invisibly) whether it wrote these two tables.
 .writeModelTables <- function(clones, censoringModels) {
   params <- list()
   values <- list()
@@ -454,6 +467,8 @@ computeCensoringWeights <- function(clones,
   postGraceValues <- list()
   interactionValues <- list()
   interactionBasis <- list()
+  timeVaryingValues <- list()
+  lastIntervals <- list()
   persons <- NULL
   for (model in censoringModels) {
     # initiateWithin strategies: as a binary model at G (graceStart = 0), or as the initiation hazard model
@@ -522,6 +537,21 @@ computeCensoringWeights <- function(clones,
       ) |>
         filter(.data$zValue != 0)
     }
+    if (isLogistic && !is.null(model$timeVarying)) {
+      episodes <- model$timeVarying$predictions
+      timeVaryingValues[[strategyId]] <- tibble(
+        strategyId = rep(strategyId, nrow(episodes)),
+        rowId = episodes$rowId,
+        fromK = episodes$fromInterval,
+        toK = episodes$toInterval,
+        value = episodes$value
+      )
+      lastIntervals[[strategyId]] <- tibble(
+        strategyId = strategyId,
+        rowId = model$predictions$rowId,
+        lastInterval = as.integer(model$predictions$lastDay %/% model$timeBasis$intervalLength)
+      )
+    }
     if (model$modelType == "cox") {
       # Through horizon + 1, the post-grace evalDay of an initiateWithin strategy's hazard model of the days
       # before graceStart (its survival there is replaced, see .computeSurvival()):
@@ -569,7 +599,12 @@ computeCensoringWeights <- function(clones,
     list(tibble(strategyId = integer(0), k = integer(0), columnIndex = integer(0), zValue = numeric(0))),
     interactionBasis
   ))
-  invisible(NULL)
+  timeVarying <- length(lastIntervals) > 0
+  if (timeVarying) {
+    clones$ccwWTimeVarying <- dplyr::bind_rows(timeVaryingValues)
+    clones$ccwWLastIntervals <- dplyr::bind_rows(lastIntervals)
+  }
+  invisible(timeVarying)
 }
 
 # The day whose survival gives the weight W(d) of the day `day` (an SQL expression of days since index),
@@ -636,6 +671,28 @@ computeCensoringWeights <- function(clones,
   invisible(NULL)
 }
 
+# Stops when a weight needs the survival of a hazard model with time-varying covariates beyond a person's
+# last interval at risk (ccwWNeeded's lastInterval against ccwWLastIntervals, see .computeSurvival()): the
+# model knows their part of the linear predictor only up to it (plan section 6). The weights read
+# S(evalDay) only up to the person's last day at risk, so this means models fit on other clones. The
+# survival of postEvalDay, which the post-grace survival replaces, is not used.
+.checkTimeVaryingIntervals <- function(clones) {
+  beyond <- .andromedaSql(clones, "
+    SELECT COUNT(*) AS n
+    FROM ccwWNeeded
+    INNER JOIN ccwWParams
+      ON ccwWNeeded.strategyId = ccwWParams.strategyId
+    INNER JOIN ccwWLastIntervals
+      ON ccwWNeeded.strategyId = ccwWLastIntervals.strategyId
+        AND ccwWNeeded.rowId = ccwWLastIntervals.rowId
+    WHERE ccwWNeeded.lastInterval > ccwWLastIntervals.lastInterval
+      AND NOT (ccwWParams.postGrace AND ccwWNeeded.evalDay = ccwWParams.postEvalDay);")$n
+  if (beyond > 0) {
+    stop(sprintf("%d weight(s) need the time-varying covariates of a censoring model after a person's last day at risk, where the model does not have them. Were the censoring models fit on these clones?", beyond))
+  }
+  invisible(NULL)
+}
+
 # log(1 - expit(eta)) = -log(1 + exp(eta)), computed without overflow.
 .logOneMinusExpitSql <- function(eta) {
   return(sprintf("-(CASE WHEN %1$s > 30 THEN %1$s ELSE LN(1 + EXP(%1$s)) END)", eta))
@@ -643,8 +700,9 @@ computeCensoringWeights <- function(clones,
 
 # Fills ccwWSurvival (strategyId, rowId, evalDay, survival, numeratorSurvival) for the distinct
 # strategyId, rowId and evalDay of `table`: for binary models the probability of starting by G after the
-# switch (1 before), and for hazard models S(evalDay | X).
-.computeSurvival <- function(clones, table) {
+# switch (1 before), and for hazard models S(evalDay | X). `timeVarying`: whether .writeModelTables()
+# wrote the time-varying covariates' tables.
+.computeSurvival <- function(clones, table, timeVarying = FALSE) {
   .andromedaExecute(clones, sprintf("
     CREATE TABLE ccwWNeeded AS
     SELECT DISTINCT %1$s.strategyId,
@@ -659,6 +717,9 @@ computeCensoringWeights <- function(clones,
     FROM %1$s
     INNER JOIN ccwWParams
       ON %1$s.strategyId = ccwWParams.strategyId;", table))
+  if (timeVarying) {
+    .checkTimeVaryingIntervals(clones)
+  }
   .andromedaExecute(clones, "
     CREATE TABLE ccwWSurvival (
       strategyId INTEGER,
@@ -698,7 +759,20 @@ computeCensoringWeights <- function(clones,
     WHERE ccwWNeeded.modelType = 'cox';")
   # Logistic: the covariate-by-time interaction part of the linear predictor per person and interval
   # (covariateTimeInteraction), and the cumulative log survival over the intervals, per person, up to
-  # the last interval needed.
+  # the last interval needed. With time-varying covariates, the linear predictor also adds their part in
+  # the person's interval (a range join on the episodes of ccwWTimeVarying, which do not overlap, so each
+  # row matches at most one episode); a part of -Inf (a structural zero) gives a hazard of 0, also in an
+  # interval whose baseline hazard is 1.
+  eta <- "ccwWIntervals.baseline + COALESCE(ccwWValues.value, 0) + COALESCE(ccwWInteractionTerms.value, 0)"
+  timeVaryingJoin <- ""
+  if (timeVarying) {
+    eta <- sprintf("CASE WHEN ccwWTimeVarying.value = CAST('-inf' AS DOUBLE) THEN ccwWTimeVarying.value ELSE %s + COALESCE(ccwWTimeVarying.value, 0) END", eta)
+    timeVaryingJoin <- "
+    LEFT JOIN ccwWTimeVarying
+      ON persons.strategyId = ccwWTimeVarying.strategyId
+        AND persons.rowId = ccwWTimeVarying.rowId
+        AND ccwWIntervals.k BETWEEN ccwWTimeVarying.fromK AND ccwWTimeVarying.toK"
+  }
   .andromedaExecute(clones, "
     CREATE TABLE ccwWInteractionTerms AS
     SELECT ccwWInteractionValues.strategyId,
@@ -736,7 +810,7 @@ computeCensoringWeights <- function(clones,
     LEFT JOIN ccwWInteractionTerms
       ON persons.strategyId = ccwWInteractionTerms.strategyId
         AND persons.rowId = ccwWInteractionTerms.rowId
-        AND ccwWIntervals.k = ccwWInteractionTerms.k;", .logOneMinusExpitSql("(ccwWIntervals.baseline + COALESCE(ccwWValues.value, 0) + COALESCE(ccwWInteractionTerms.value, 0))")))
+        AND ccwWIntervals.k = ccwWInteractionTerms.k%s;", .logOneMinusExpitSql(sprintf("(%s)", eta)), timeVaryingJoin))
   .andromedaExecute(clones, sprintf("
     CREATE TABLE ccwWNumeratorCumulative AS
     SELECT strategyId,
@@ -988,7 +1062,7 @@ computeWeightDistribution <- function(weightedClones, days = NULL) {
   }
   # The clones under follow-up on each day, with the day whose survival gives their weight, evaluated
   # as in computeCensoringWeights():
-  .writeModelTables(weightedClones, censoringModels)
+  timeVarying <- .writeModelTables(weightedClones, censoringModels)
   offset <- if (metaData$sameDayOrdering == "deviationFirst") 0L else 1L
   if (!ranges) {
     .andromedaExecute(weightedClones, sprintf("
@@ -1009,7 +1083,7 @@ computeWeightDistribution <- function(weightedClones, days = NULL) {
     .createCloneDayRanges(weightedClones, offset)
   }
   .checkPredictionsExist(weightedClones, "ccwDCloneDays")
-  .computeSurvival(weightedClones, "ccwDCloneDays")
+  .computeSurvival(weightedClones, "ccwDCloneDays", timeVarying)
   caps <- metaData$weights$caps
   weightedClones$ccwWCaps <- caps |>
     filter(!is.na(.data$cap)) |>

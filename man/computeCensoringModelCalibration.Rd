@@ -9,7 +9,8 @@ computeCensoringModelCalibration(
   censoringModels,
   numberOfGroups = 10,
   cloneCensorWeightData = NULL,
-  strataCovariateIds = NULL
+  strataCovariateIds = NULL,
+  .dailyHazardCache = NULL
 )
 }
 \arguments{
@@ -22,11 +23,19 @@ weighted clones returned by \code{\link[=computeCensoringWeights]{computeCensori
 \item{numberOfGroups}{The number of groups (quantiles) of the prediction.}
 
 \item{cloneCensorWeightData}{The object of type \link{CloneCensorWeightData} the clones were created
-from. Needed only with \code{strataCovariateIds}.}
+from. Needed only with \code{strataCovariateIds}; with hazard models that use
+time-varying covariates, it also stratifies the grace-period selection
+check by them (see \code{\link[=computeGracePeriodSelection]{computeGracePeriodSelection()}}).}
 
 \item{strataCovariateIds}{IDs of covariates by which the calibration is also reported: per
 covariate, group 1 holds the persons with a non-zero value and group 0 the
-others.}
+others. Time-varying covariates (see details) stratify the \code{"dailyHazard"}
+rows only, so they are an error when no hazard model uses time-varying
+covariates.}
+
+\item{.dailyHazardCache}{For internal use (\code{\link[=computeCcwDiagnostics]{computeCcwDiagnostics()}}): \code{NULL}, or an environment that
+keeps the \code{"dailyHazard"} rows of each hazard model across calls, so that a
+model that several sets of censoring models share is evaluated once.}
 }
 \value{
 A tibble of class \code{CcwCensoringModelCalibration} with columns \code{strategyId}, \code{model} (\code{"binary"} or
@@ -34,8 +43,10 @@ A tibble of class \code{CcwCensoringModelCalibration} with columns \code{strateg
 model), \code{graceRegime} (that of the models of an \code{"initiateWithin"} strategy, \code{NA} for the other
 strategies), \code{grouping} (\code{"prediction"}: groups of the prediction, \code{group} 1 holding the lowest
 predictions; \code{"overall"}: all persons, the calibration in the large; \code{"covariate"}: by
-\code{covariateId}), \code{covariateId}, \code{group}, \code{persons}, \code{predicted} (the mean prediction in the group)
-and \code{observed} (the share who started by \code{G}). The attribute \code{strategyLabels} holds the strategy
+\code{covariateId}; with time-varying covariates also \code{"dailyHazard"} and \code{"dailyHazardCovariate"}, see
+details), \code{covariateId}, \code{group}, \code{persons}, \code{predicted} (the mean prediction in the group)
+and \code{observed} (the share who started by \code{G}), and with time-varying covariates \code{dayBandStart} and
+\code{dayBandEnd}. The attribute \code{strategyLabels} holds the strategy
 labels, \code{graceEnds} the \code{G} of each strategy (\code{NA} without a grace period), and
 \code{gracePeriodSelection} the result of \code{\link[=computeGracePeriodSelection]{computeGracePeriodSelection()}}.
 }
@@ -103,6 +114,22 @@ each fit (as \code{\link[=computeCcwDiagnostics]{computeCcwDiagnostics()}} does)
 
 Besides the groups of the prediction, the result has the calibration in the large (all persons in
 one group) and, with \code{strataCovariateIds}, the persons with and without each of these covariates.
+
+\strong{Time-varying covariates.} For each pooled logistic initiation hazard model that uses time-varying
+covariates (\code{useTimeVaryingCovariates = TRUE} in \code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}), of every strategy
+(\code{"neverInitiate"} included, and the hazard model of the days before \code{graceStart}), the result also
+compares the observed share of initiations with the mean predicted hazard per interval, over the
+person-intervals of the model's fit (each person at risk on the intervals through their last day at
+risk): grouping \code{"dailyHazard"} by group of the covariate part of the linear predictor (the baseline
+covariates, their interactions and the time-varying part; groups of the hazard itself would mostly
+follow the time basis, which is calibrated per interval), and grouping \code{"dailyHazardCovariate"} by
+level of each time-varying covariate in \code{strataCovariateIds} on the interval (group 1 non-zero, 0
+zero), within day bands: each day of the grace period, then bands of 30 days. \code{persons} then counts
+person-intervals, and the columns \code{dayBandStart} and \code{dayBandEnd} give the band (they are present only
+with such rows; an interval belongs to the band that holds its first day). Time-varying covariates in
+\code{strataCovariateIds} stratify only these rows. The rows at \code{G} of such a hazard model are given only
+where they are defined, with \code{graceRegime = "naturalGrace"}: otherwise \code{1 - S(G)} of a person who
+started before \code{G} would need the covariates after the start.
 }
 \examples{
 # Simulated data, its study population, and the clones of two strategies:

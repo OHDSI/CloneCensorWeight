@@ -144,4 +144,61 @@ test_that("plotCensoringModelCalibration returns a ggplot and saves it", {
   expect_true(file.exists(fileName))
   expect_error(plotCensoringModelCalibration(calibration[, -2]), "model")
   expect_error(plotCensoringModelCalibration(calibration, labels = "A"), "labels")
+  # Daily rows only (hazard models with time-varying covariates outside natural grace): a clear stop.
+  expect_error(plotCensoringModelCalibration(transform(calibration, grouping = "dailyHazard")), "no rows at the end of the grace period")
+})
+
+test_that("Hazard models with time-varying covariates get the daily hazard calibration, by group and by level (plan T7)", {
+  fixture <- m5TvClones(list(
+    createTreatmentStrategy(1, "Defer", "notInitiateWithin", graceEnd = 7),
+    createTreatmentStrategy(2, "Never", "neverInitiate")
+  ))
+  on.exit({
+    close(fixture$clones)
+    close(fixture$data)
+  })
+  args <- createFitCensoringModelsArgs(prior = Cyclops::createPrior("laplace", exclude = c(0), variance = 1), covariateTimeInteraction = "none", useTimeVaryingCovariates = TRUE)
+  models <- suppressMessages(fitCensoringModels(fixture$clones, fixture$data, args))
+  calibration <- computeCensoringModelCalibration(fixture$clones, models, numberOfGroups = 3, fixture$data, strataCovariateIds = 1003)
+  expect_equal(colnames(calibration)[11:12], c("dayBandStart", "dayBandEnd"))
+  # The hazard model of notInitiateWithin with time-varying covariates has no rows at G (1 - S(G) of an
+  # early starter would need the covariates after the start), only its binary model would:
+  expect_false(any(calibration$grouping %in% c("prediction", "overall")))
+  # By hand, over the person-days of each model's fit: the hazard with L(k) read from the data, groups of
+  # the covariate part X beta + L(k) gamma per band (each day of the grace period; days 0-20 for
+  # neverInitiate), and the levels of L(k):
+  for (strategyId in 1:2) {
+    model <- models[[strategyId]]
+    fit <- model$predictions[model$predictions$inFit, ]
+    values <- m5TvValues(model, fixture$data, fit$rowId)
+    part <- fit$linearPredictor + model$coefficients[["1003"]] * values
+    hazard <- plogis(part + rep(model$intervals$baseline, each = nrow(fit)))
+    day <- col(part) - 1L
+    atRisk <- day <= fit$lastDay
+    started <- day == fit$lastDay & fit$y == 1
+    band <- if (strategyId == 1) day else 0L * day
+    hand <- do.call(rbind, lapply(sort(unique(band[atRisk])), function(b) {
+      inBand <- atRisk & band == b
+      group <- ceiling(rank(part[inBand], ties.method = "min") * 3 / sum(inBand))
+      group <- match(group, sort(unique(group)))
+      level <- values[inBand]
+      rbind(
+        data.frame(grouping = "dailyHazard", covariateId = NA_real_, group = sort(unique(group)), persons = as.vector(table(group)), predicted = as.vector(tapply(hazard[inBand], group, mean)), observed = as.vector(tapply(started[inBand], group, mean)), dayBandStart = b),
+        data.frame(grouping = "dailyHazardCovariate", covariateId = 1003, group = as.integer(sort(unique(level))), persons = as.vector(table(level)), predicted = as.vector(tapply(hazard[inBand], level, mean)), observed = as.vector(tapply(started[inBand], level, mean)), dayBandStart = b)
+      )
+    }))
+    hand <- hand[order(hand$grouping, hand$dayBandStart, hand$group), ]
+    actual <- as.data.frame(as.list(calibration[calibration$strategyId == strategyId, c("grouping", "covariateId", "group", "persons", "predicted", "observed", "dayBandStart")]))
+    actual <- actual[order(actual$grouping, actual$dayBandStart, actual$group), ]
+    rownames(hand) <- rownames(actual) <- NULL
+    expect_equal(actual, hand, tolerance = 1e-10)
+  }
+  expect_equal(unique(calibration$dayBandEnd[calibration$strategyId == 2]), 20L)
+  # Time-varying covariates stratify only those rows, so with models that do not use them (here the
+  # models without their time-varying element) they stop:
+  off <- models
+  for (strategyId in 1:2) {
+    off[[strategyId]]$timeVarying <- NULL
+  }
+  expect_error(computeCensoringModelCalibration(fixture$clones, off, 3, fixture$data, strataCovariateIds = 1003), "stratify only the \"dailyHazard\" calibration")
 })

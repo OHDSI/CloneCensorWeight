@@ -104,6 +104,42 @@ test_that("computeWeightDistribution reports the exact W(d) for every strategy t
   }
 })
 
+test_that("computeWeightDistribution and computeWeightSummary add the time-varying part of a hazard model (plan T6)", {
+  analysis <- distributionAnalysis("neverInitiate")
+  on.exit({
+    close(analysis$clones)
+    close(analysis$data)
+  })
+  # A time-varying part that rises, then falls, injected into the neverInitiate model (plan section 5.7) for
+  # the persons at risk on day 3, on their intervals up to their last at risk:
+  model <- analysis$models[[2]]
+  persons <- model$predictions[model$predictions$lastDay >= 3, ]
+  episodes <- data.frame(
+    rowId = rep(persons$rowId, 2),
+    fromInterval = rep(c(2L, 6L), each = nrow(persons)),
+    toInterval = pmin(rep(c(5L, 20L), each = nrow(persons)), rep(persons$lastDay, 2)),
+    value = rep(c(0.8, -0.6), each = nrow(persons))
+  )
+  model$timeVarying <- list(covariateIds = 1950, predictions = dplyr::as_tibble(episodes[episodes$fromInterval <= episodes$toInterval, ]))
+  models <- analysis$models
+  models[[2]] <- model
+  weighted <- suppressMessages(computeCensoringWeights(analysis$clones, models, createComputeWeightsArgs(stabilized = FALSE, truncation = createWeightTruncation("none"))))
+  on.exit(close(weighted), add = TRUE)
+  days <- c(0:6, 10, 20)
+  hand <- handDistribution(list(clones = analysis$clones, models = models), weighted, days, stabilized = FALSE)
+  expect_equal(asPlainDataFrame(computeWeightDistribution(weighted, days = days)), hand$distribution, tolerance = 1e-10)
+  without <- handDistribution(analysis, weighted, days, stabilized = FALSE)
+  expect_gt(max(abs(hand$w - without$w)), 0.01)
+  # The summary's unstabilized weights before truncation, per strategy and band:
+  summary <- computeWeightSummary(weighted, days = days, dayBandStarts = c(0, 6))
+  rows <- summary[summary$scale == "unstabilized" & summary$truncation == "before", ]
+  group <- paste(hand$cloneDays$strategyId, ifelse(hand$cloneDays$day < 6, 0, 6))
+  rowGroup <- paste(rows$strategyId, rows$bandStart)
+  expect_equal(rows$cloneDays, as.vector(table(group)[rowGroup]))
+  expect_equal(rows$meanWeight, as.vector(tapply(hand$w, group, mean)[rowGroup]), tolerance = 1e-10)
+  expect_equal(rows$maxWeight, as.vector(tapply(hand$w, group, max)[rowGroup]), tolerance = 1e-10)
+})
+
 test_that("computeWeightDistribution reports the exact W(d) on its default days and leaves no tables behind", {
   analysis <- distributionAnalysis("neverInitiate")
   on.exit({

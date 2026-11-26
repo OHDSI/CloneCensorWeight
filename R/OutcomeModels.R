@@ -138,10 +138,11 @@
 #' support (the nonzero coefficients) and on its variance, which ignores the selection of the covariates
 #' and of the variance by cross-validation. A hazard model fit on a uniform sample of its risk set
 #' (`maxCohortSizeForFitting`) has scores for the persons of the sample only. It stops for the Cox
-#' censoring model, for binary models that [CohortMethod::createPs()] fit on a sample (set
-#' `maxCohortSizeForFitting = 0` or use the bootstrap), for indicator intervals whose hazard a sample
-#' left to a plug-in from the whole risk set, and for censoring models saved by an earlier version, which
-#' must be refit.
+#' censoring model, for censoring models that use time-varying covariates (`useTimeVaryingCovariates =
+#' TRUE` in [createFitCensoringModelsArgs()]; use the bootstrap), for binary models that
+#' [CohortMethod::createPs()] fit on a sample (set `maxCohortSizeForFitting = 0` or use the bootstrap),
+#' for indicator intervals whose hazard a sample left to a plug-in from the whole risk set, and for
+#' censoring models saved by an earlier version, which must be refit.
 #'
 #' @param weightedClones      A `CcwClones` object with weighted segments, as created by
 #'                            `computeCensoringWeights()`.

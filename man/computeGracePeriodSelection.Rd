@@ -9,7 +9,8 @@ computeGracePeriodSelection(
   censoringModels = NULL,
   numberOfGroups = 10,
   alpha = 0.05,
-  stratifyByDay = TRUE
+  stratifyByDay = TRUE,
+  cloneCensorWeightData = NULL
 )
 }
 \arguments{
@@ -24,6 +25,10 @@ weighted clones returned by \code{\link[=computeCensoringWeights]{computeCensori
 \item{alpha}{The level of the test behind the flag.}
 
 \item{stratifyByDay}{Also stratify the Mantel-Haenszel rate ratio by the day of the grace period?}
+
+\item{cloneCensorWeightData}{\code{NULL}, or the object of type \link{CloneCensorWeightData} the censoring models
+were fit on, whose time-varying covariates stratify the rate ratio when the
+hazard model uses them.}
 }
 \value{
 A tibble of class \code{CcwGracePeriodSelection} with columns \code{strategyId}, \code{grouping} (\code{"overall"} or
@@ -79,6 +84,19 @@ person-time, and concerns \code{initiateWithinModel}: a flag there means that
 \code{graceRegime = "naturalGrace"} both models give the probability of starting on day \code{G} of the
 persons who reach day \code{G} untreated, the risk set of the hazard model on day \code{G}, so the check does
 not choose between them.
+
+When the hazard model uses time-varying covariates (\code{useTimeVaryingCovariates = TRUE} in
+\code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}), the groups are those of its baseline part (\code{1 - S(G | X)} with the
+time-varying part 0): the time-varying part along a person's path would compare initiators and others
+on covariates measured at different times. With \code{cloneCensorWeightData}, the strata are also crossed
+with the time-varying part of its linear predictor on each day, from the covariates' values of that day
+(on the day's interval of the model) in initiated and not-initiated person-time alike: its distinct
+values when there are at most \code{numberOfGroups} (for example the levels of binary covariates), else
+\code{numberOfGroups} groups of it of about equal person-days. Otherwise a covariate that changes after day
+0, makes starting less likely and the outcome more likely would raise a flag when starting has no
+effect. The summary then has the column \code{byTimeVarying}. Since these strata use the covariates after
+the start, an effect of starting that acts through them (starting changes the covariates, which change
+the outcome) is hidden.
 }
 \examples{
 # Simulated data, its study population, and the clones of two strategies:
