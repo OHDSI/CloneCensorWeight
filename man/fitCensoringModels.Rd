@@ -103,6 +103,8 @@ also have \code{predictions}, a tibble \verb{rowId, fromInterval, toInterval, va
 of the linear predictor of every person of the risk set on the intervals \code{fromInterval..toInterval}
 (up to the person's last interval at risk; non-zero values only), which the linear predictor of
 interval \code{k} adds; and the \code{diagnostics} \code{piecesPerPerson} (mean and maximum, \code{"plr"}),
+\code{pieceStorage} (\code{"plr"}: \code{"parentRows"} or \code{"copied"}, how the fit stored the baseline covariates, see
+\code{pieceStorage} in \code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}),
 \code{cyclopsValues} and \code{cyclopsValuesWithoutTimeVarying} (the values of the fit with and without them,
 counted for its budget, see \code{maxPieceInflation}), \code{fitSample} (the persons before and after the
 budget) and \code{predictionRows}.

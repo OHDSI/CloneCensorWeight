@@ -201,6 +201,8 @@
 #'   of the linear predictor of every person of the risk set on the intervals `fromInterval..toInterval`
 #'   (up to the person's last interval at risk; non-zero values only), which the linear predictor of
 #'   interval `k` adds; and the `diagnostics` `piecesPerPerson` (mean and maximum, `"plr"`),
+#'   `pieceStorage` (`"plr"`: `"parentRows"` or `"copied"`, how the fit stored the baseline covariates, see
+#'   `pieceStorage` in [createFitCensoringModelsArgs()]),
 #'   `cyclopsValues` and `cyclopsValuesWithoutTimeVarying` (the values of the fit with and without them,
 #'   counted for its budget, see `maxPieceInflation`), `fitSample` (the persons before and after the
 #'   budget) and `predictionRows`.
@@ -292,6 +294,13 @@ fitCensoringModels <- function(clones,
   if (fitCensoringModelsArgs$hazardModelType == "logistic" && fitCensoringModelsArgs$pooledLogisticEngine == "plr" && !.cyclopsHasPooledLogistic()) {
     stop(sprintf("pooledLogisticEngine = \"plr\" needs a Cyclops with pooled logistic regression (modelType = \"plr\"), which the loaded Cyclops %s does not have. Install one that has it, or use pooledLogisticEngine = \"lr\", which gives the same fit with more memory", utils::packageVersion("Cyclops")))
   }
+  if (useTimeVarying && .usesHazardModel(strategies, fitCensoringModelsArgs$initiateWithinModel) &&
+    fitCensoringModelsArgs$hazardModelType == "logistic" && fitCensoringModelsArgs$pooledLogisticEngine == "plr" &&
+    !identical(fitCensoringModelsArgs$pieceStorage, "copied") && !.cyclopsHasParentRows()) {
+    rlang::inform(paste0("The loaded Cyclops ", utils::packageVersion("Cyclops"), " has no parent rows (convertToCyclopsData(parentCovariates =)): the pooled logistic fits copy each person's baseline covariates to each piece, which takes more memory, so the fit budget may reduce their sample"),
+      .frequency = "once", .frequency_id = "CloneCensorWeight.noParentRows"
+    )
+  }
   if (warnDay0CovariateWindows) {
     .warnDay0CovariateWindows(strategies, cloneCensorWeightData, fitCensoringModelsArgs)
   }
@@ -332,6 +341,12 @@ fitCensoringModels <- function(clones,
     .warnTimeVaryingCovariates(strategies, cloneCensorWeightData, fitCensoringModelsArgs, timeVaryingRef, maxRiskEnd)
   }
   argsList <- fitCensoringModelsArgs$toList()
+  # NULL pieceStorage with the switch on (args built by hand) is the default, as in .useParentRows(), so the
+  # fit keys and the models' settings say "parentRows" (settings without it, saved before it existed, are
+  # "copied"):
+  if (useTimeVarying && is.null(argsList$pieceStorage)) {
+    argsList$pieceStorage <- "parentRows"
+  }
   if (is.null(subsampleSeed)) {
     subsampleSeed <- .defaultSubsampleSeed(fitCensoringModelsArgs)
   }
@@ -603,6 +618,11 @@ fitCensoringModels <- function(clones,
     argsList$timeBasis <- NULL
     argsList$covariateTimeInteraction <- NULL
     argsList$pooledLogisticEngine <- NULL
+  }
+  # pieceStorage matters only to the "plr" hazard model; "copied", the storage of settings saved before
+  # the setting existed, is left out, so that their keys match:
+  if (!identical(argsList$pooledLogisticEngine, "plr") || identical(argsList$pieceStorage, "copied")) {
+    argsList$pieceStorage <- NULL
   }
   # "lr", the engine of settings saved before the setting existed, is left out, so that their keys match:
   if (identical(argsList$pooledLogisticEngine, "lr")) {
@@ -1639,6 +1659,21 @@ fitCensoringModels <- function(clones,
   return("convertToLongOutcome" %in% getNamespaceExports("Cyclops"))
 }
 
+# TRUE when the loaded Cyclops stores covariates once per parent of its plr subjects
+# (convertToCyclopsData(parentCovariates =)). Cyclops 4.0.2 builds differ, so the version cannot tell.
+.cyclopsHasParentRows <- function() {
+  return("parentCovariates" %in% names(formals(Cyclops::convertToCyclopsData)))
+}
+
+# Does a pooled logistic fit with time-varying covariates store the baseline covariates once per person?
+# (The budget and the fit both ask, so that they agree.)
+.useParentRows <- function(fitCensoringModelsArgs) {
+  return(isTRUE(fitCensoringModelsArgs$useTimeVaryingCovariates) &&
+    identical(fitCensoringModelsArgs$pooledLogisticEngine, "plr") &&
+    !identical(fitCensoringModelsArgs$pieceStorage, "copied") &&
+    .cyclopsHasParentRows())
+}
+
 # The outcomes of the pooled logistic regression with Cyclops's modelType = "plr" (interval k is plr
 # interval k + 1): a person's rows are the intervals of `fitIntervals` up to their last interval. When
 # the fit intervals are consecutive, a person is one row (implicit rows: entry, exit, y); otherwise a
@@ -1686,11 +1721,13 @@ fitCensoringModels <- function(clones,
 # `fixedIds` also fixed at 0 (and left out of the coefficients), and `refit` (.fitCyclops(), with
 # `start`, a function of the covariate IDs that gives the starting coefficients). `covariateReach`: NULL,
 # or the largest lastInterval of the persons with each covariate (.covariateReach()), for rows that are
-# pieces of persons (.createPooledPieces()).
+# pieces of persons (.createPooledPieces()). `parentCovariates`: NULL, or the persons' baseline covariates
+# (an Andromeda table, rowId = the person), stored once per person (Cyclops parent rows, the outcomes'
+# parentId) while `covariates` holds those of the pieces.
 .fitPooledRows <- function(pooled, covariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, prior, fitCensoringModelsArgs,
-                           cyclopsData = NULL, extraIds = NULL, buildOnly = FALSE, fixedIds = NULL, refit = NULL, covariateReach = NULL) {
+                           cyclopsData = NULL, extraIds = NULL, buildOnly = FALSE, fixedIds = NULL, refit = NULL, covariateReach = NULL, parentCovariates = NULL) {
   if (is.null(cyclopsData)) {
-    built <- .pooledRowsData(pooled, covariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, covariateReach)
+    built <- .pooledRowsData(pooled, covariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, covariateReach, parentCovariates)
     cyclopsData <- built$cyclopsData
     extraIds <- built$extraIds
   }
@@ -1714,7 +1751,7 @@ fitCensoringModels <- function(clones,
 }
 
 # The Cyclops data of .fitPooledRows() and the IDs of its extra (fixed) basis columns.
-.pooledRowsData <- function(pooled, covariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, covariateReach = NULL) {
+.pooledRowsData <- function(pooled, covariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, covariateReach = NULL, parentCovariates = NULL) {
   outcomes <- pooled$outcomes
   if (is.null(covariates)) {
     covariates <- tibble(rowId = numeric(0), covariateId = numeric(0), covariateValue = numeric(0))
@@ -1746,14 +1783,29 @@ fitCensoringModels <- function(clones,
     timeCovariateId = columnIds[interactionRef$columnIndex],
     interactionId = interactionRef$interactionId
   )[keep, ]
-  cyclopsData <- Cyclops::convertToCyclopsData(
-    outcomes,
-    covariates,
-    modelType = "plr",
-    timeBasis = if (nrow(timeBasis) > 0) timeBasis,
-    timeEffectMap = if (nrow(timeEffectMap) > 0) timeEffectMap,
-    quiet = TRUE
-  )
+  # (Two calls, so that a Cyclops without parent rows never sees the argument. The persons of
+  # `parentCovariates` without rows leave quietly.)
+  if (is.null(parentCovariates)) {
+    cyclopsData <- Cyclops::convertToCyclopsData(
+      outcomes,
+      covariates,
+      modelType = "plr",
+      timeBasis = if (nrow(timeBasis) > 0) timeBasis,
+      timeEffectMap = if (nrow(timeEffectMap) > 0) timeEffectMap,
+      quiet = TRUE
+    )
+  } else {
+    cyclopsData <- Cyclops::convertToCyclopsData(
+      outcomes,
+      covariates,
+      modelType = "plr",
+      timeBasis = if (nrow(timeBasis) > 0) timeBasis,
+      timeEffectMap = if (nrow(timeEffectMap) > 0) timeEffectMap,
+      quiet = TRUE,
+      parentCovariates = collect(parentCovariates) |>
+        dplyr::rename(parentId = "rowId")
+    )
+  }
   return(list(cyclopsData = cyclopsData, extraIds = columnIds[extra]))
 }
 
@@ -1924,6 +1976,9 @@ fitCensoringModels <- function(clones,
   # The engine: "lr" expands the rows (person x interval) with their covariates in Andromeda; "plr" keeps
   # the covariates one row per person and gives Cyclops the intervals (.createPooledRows()).
   engine <- fitCensoringModelsArgs$pooledLogisticEngine
+  # With time-varying covariates, "plr" stores each person's baseline covariates once (Cyclops parent rows)
+  # or on each piece:
+  parentRows <- .useParentRows(fitCensoringModelsArgs)
   events <- sum(fitSet$y)
   # The reweight bootstrap: whether this replicate refits the full data's Cyclops data (`entry`).
   entry <- refit$entry
@@ -2253,11 +2308,12 @@ fitCensoringModels <- function(clones,
     }
     if (!is.null(timeVarying)) {
       # The model with covariates on the pieces of the persons, with the baseline covariates of the person
-      # and the time-varying ones of the piece; the interaction keep check uses each person's covariates
-      # and lastInterval (.covariateReach()). The numerator keeps the person rows.
-      pieces <- .createPooledPieces(covariateData, fitSet, fitIntervals, structural = length(structuralIds) > 0)
+      # (once per person with parent rows, the persons of fitCovariates) and the time-varying ones of the
+      # piece; the interaction keep check uses each person's covariates and lastInterval
+      # (.covariateReach()). The numerator keeps the person rows.
+      pieces <- .createPooledPieces(covariateData, fitSet, fitIntervals, structural = length(structuralIds) > 0, parentIds = parentRows)
       piecesPerPerson <- pieces$piecesPerPerson
-      .createPieceCovariates(covariateData)
+      .createPieceCovariates(covariateData, baseline = !parentRows)
       presentTimeVaryingIds <- .andromedaSql(covariateData, "
         SELECT DISTINCT pieceCovariates.covariateId
         FROM pieceCovariates
@@ -2271,10 +2327,12 @@ fitCensoringModels <- function(clones,
         denominatorRowWeights <- tibble(rowId = denominatorRowPersons$rowId, weights = fitSet[["frequency"]][match(denominatorRowPersons$personRowId, fitSet$rowId)])
       }
       denominatorData <- function() {
-        .fitPooledRows(pieces, covariateData$pieceCovariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, prior, fitCensoringModelsArgs, buildOnly = TRUE, covariateReach = piecesReach)
+        .fitPooledRows(pieces, covariateData$pieceCovariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, prior, fitCensoringModelsArgs, buildOnly = TRUE, covariateReach = piecesReach,
+                       parentCovariates = if (parentRows) fitCovariates)
       }
       fitDenominator <- function(prior) {
-        .fitPooledRows(pieces, covariateData$pieceCovariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, prior, fitCensoringModelsArgs, refit = cyclopsRefit(FALSE), covariateReach = piecesReach)
+        .fitPooledRows(pieces, covariateData$pieceCovariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, prior, fitCensoringModelsArgs, refit = cyclopsRefit(FALSE), covariateReach = piecesReach,
+                       parentCovariates = if (parentRows) fitCovariates)
       }
     }
   }
@@ -2521,6 +2579,7 @@ fitCensoringModels <- function(clones,
       predictions = timeVaryingPredictions,
       diagnostics = list(
         piecesPerPerson = piecesPerPerson,
+        pieceStorage = if (engine == "plr") (if (parentRows) "parentRows" else "copied"),
         cyclopsValues = budget$valuesOn,
         cyclopsValuesWithoutTimeVarying = budget$valuesOff,
         fitSample = fitSample,
@@ -3030,8 +3089,10 @@ fitCensoringModels <- function(clones,
 # without (`off`) and with (`on`) them, from the persons' rows of `grid` (one subject per person, or one
 # per piece, for "plr"; the person-interval rows for "lr"), counted with frequency weights in DuckDB, and
 # the budget: maxPieceInflation times the values per person without them, times maxCohortSizeForFitting
-# (Inf without a budget). For "plr" it leaves table pieces (.createPooledPieces()) in `andromeda`, which
-# the fit uses unless the caller removes it (another sample, or a structural zero).
+# (Inf without a budget). For "plr", the values with them are those the fit stores: with Cyclops parent
+# rows (.useParentRows()) the baseline covariates once per person, otherwise on every piece. For "plr" it
+# leaves table pieces (.createPooledPieces()) in `andromeda`, which the fit uses unless the caller removes
+# it (another sample, or a structural zero).
 .timeVaryingFitBudget <- function(andromeda, fitSet, grid, fitCensoringModelsArgs) {
   andromeda$budgetPersons <- tibble(rowId = fitSet$rowId, lastInterval = as.integer(fitSet$lastInterval), frequency = .frequency(fitSet))
   on.exit(andromeda$budgetPersons <- NULL)
@@ -3039,27 +3100,53 @@ fitCensoringModels <- function(clones,
   if (fitCensoringModelsArgs$pooledLogisticEngine == "plr") {
     pieces <- .createPooledPieces(andromeda, fitSet, grid$fitIntervals, outcomes = FALSE)
     piecesPerPerson <- pieces$piecesPerPerson
+    # The baseline covariates per person, counted once:
+    .andromedaExecute(andromeda, "
+      CREATE TABLE budgetBaseline AS
+      SELECT rowId, COUNT(*) AS n
+      FROM covariates
+      WHERE rowId IN (SELECT rowId FROM budgetPersons)
+      GROUP BY rowId;")
+    on.exit(andromeda$budgetBaseline <- NULL, add = TRUE)
     sizes <- .andromedaSql(andromeda, "
-      SELECT
-        (SELECT SUM(budgetPersons.frequency * (1 + COALESCE(baseline.n, 0)))
-          FROM budgetPersons
-          INNER JOIN (SELECT DISTINCT personRowId FROM pieces) withRows
-            ON budgetPersons.rowId = withRows.personRowId
-          LEFT JOIN (SELECT rowId, COUNT(*) AS n FROM covariates GROUP BY rowId) baseline
-            ON budgetPersons.rowId = baseline.rowId) AS valuesOff,
-        (SELECT SUM(budgetPersons.frequency * (1 + COALESCE(baseline.n, 0)))
-          FROM pieces
-          INNER JOIN budgetPersons
-            ON pieces.personRowId = budgetPersons.rowId
-          LEFT JOIN (SELECT rowId, COUNT(*) AS n FROM covariates GROUP BY rowId) baseline
-            ON budgetPersons.rowId = baseline.rowId) +
-        (SELECT COALESCE(SUM(budgetPersons.frequency), 0)
-          FROM pieces
-          INNER JOIN budgetPersons
-            ON pieces.personRowId = budgetPersons.rowId
-          INNER JOIN tvValues
-            ON pieces.personRowId = tvValues.rowId
-              AND pieces.entry BETWEEN tvValues.fromInterval AND tvValues.toInterval) AS valuesOn;")
+      SELECT personSums.valuesOff,
+        personSums.personRows,
+        pieceSums.pieceRows,
+        pieceSums.copiedBaseline,
+        timeVaryingSums.valuesTimeVarying
+      FROM (
+        SELECT SUM(budgetPersons.frequency * (1 + COALESCE(budgetBaseline.n, 0))) AS valuesOff,
+          SUM(budgetPersons.frequency) AS personRows
+        FROM budgetPersons
+        INNER JOIN (SELECT DISTINCT personRowId FROM pieces) withRows
+          ON budgetPersons.rowId = withRows.personRowId
+        LEFT JOIN budgetBaseline
+          ON budgetPersons.rowId = budgetBaseline.rowId
+      ) personSums
+      CROSS JOIN (
+        SELECT SUM(budgetPersons.frequency) AS pieceRows,
+          SUM(budgetPersons.frequency * COALESCE(budgetBaseline.n, 0)) AS copiedBaseline
+        FROM pieces
+        INNER JOIN budgetPersons
+          ON pieces.personRowId = budgetPersons.rowId
+        LEFT JOIN budgetBaseline
+          ON budgetPersons.rowId = budgetBaseline.rowId
+      ) pieceSums
+      CROSS JOIN (
+        SELECT COALESCE(SUM(budgetPersons.frequency), 0) AS valuesTimeVarying
+        FROM pieces
+        INNER JOIN budgetPersons
+          ON pieces.personRowId = budgetPersons.rowId
+        INNER JOIN tvValues
+          ON pieces.personRowId = tvValues.rowId
+            AND pieces.entry BETWEEN tvValues.fromInterval AND tvValues.toInterval
+      ) timeVaryingSums;")
+    sizes$valuesOn <- if (.useParentRows(fitCensoringModelsArgs)) {
+      # The baseline covariates once per person, a row per piece, the time-varying values per piece:
+      sizes$valuesOff - sizes$personRows + sizes$pieceRows + sizes$valuesTimeVarying
+    } else {
+      sizes$pieceRows + sizes$copiedBaseline + sizes$valuesTimeVarying
+    }
   } else {
     counts <- cumsum(tabulate(grid$fitIntervals + 1L, nbins = grid$nIntervals))
     andromeda$budgetIntervals <- tibble(k = c(-1L, seq_len(grid$nIntervals) - 1L), cum = c(0, counts))
@@ -3646,10 +3733,11 @@ fitCensoringModels <- function(clones,
 # otherwise; y = 1 in the person's interval of initiation only. With `structural`, the pieces on which a
 # covariate with a structural zero is non-zero (tvStructuralRuns) are left out. Writes table pieces
 # (pieceId, personRowId, entry, exit) of `andromeda`, unless it has one of the same persons and intervals
-# (.timeVaryingFitBudget()), and, with `outcomes`, returns the Cyclops outcomes (intervals k + 1), the
-# persons with pieces (rowId, lastInterval), the number of person-interval rows, the pieces per person
-# (mean, maximum) and the persons of the pieces (pieceId, personRowId).
-.createPooledPieces <- function(andromeda, fitSet, fitIntervals, structural = FALSE, outcomes = TRUE) {
+# (.timeVaryingFitBudget()), and, with `outcomes`, returns the Cyclops outcomes (intervals k + 1; with
+# `parentIds`, also the person's rowId as parentId, for Cyclops parent rows), the persons with pieces
+# (rowId, lastInterval), the number of person-interval rows, the pieces per person (mean, maximum) and the
+# persons of the pieces (pieceId, personRowId).
+.createPooledPieces <- function(andromeda, fitSet, fitIntervals, structural = FALSE, outcomes = TRUE, parentIds = FALSE) {
   consecutive <- length(fitIntervals) > 0 && all(diff(fitIntervals) == 1L)
   first <- if (length(fitIntervals) > 0) fitIntervals[1] else 0L
   last <- if (length(fitIntervals) > 0) fitIntervals[length(fitIntervals)] else -1L
@@ -3672,7 +3760,8 @@ fitCensoringModels <- function(clones,
       subjectId = fitSet$subjectId[person],
       entry = as.integer(pieces$entry) + 1L,
       exit = as.integer(pieces$exit) + 1L,
-      y = as.numeric(yLast & pieces$exit == pmin(fitSet$lastInterval[person], last))
+      y = as.numeric(yLast & pieces$exit == pmin(fitSet$lastInterval[person], last)),
+      parentId = if (parentIds) pieces$personRowId
     )
     nRows <- sum(outcomeRows$exit - outcomeRows$entry + 1)
   } else {
@@ -3687,7 +3776,8 @@ fitCensoringModels <- function(clones,
       rowId = rows$pieceId,
       subjectId = fitSet$subjectId[rowPerson],
       interval = as.integer(rows$k) + 1L,
-      y = as.numeric(fitSet$y[rowPerson] == 1 & rows$k == fitSet$lastInterval[rowPerson])
+      y = as.numeric(fitSet$y[rowPerson] == 1 & rows$k == fitSet$lastInterval[rowPerson]),
+      parentId = if (parentIds) rows$personRowId
     )
     nRows <- nrow(outcomeRows)
   }
@@ -3751,25 +3841,26 @@ fitCensoringModels <- function(clones,
 }
 
 # The covariates of the pieces (table pieces, .createPooledPieces()) of `andromeda`: table
-# pieceCovariates (rowId = pieceId, covariateId, covariateValue), the person's baseline covariates and the
-# time-varying ones in effect on the piece.
-.createPieceCovariates <- function(andromeda) {
-  .andromedaExecute(andromeda, "
-    CREATE TABLE pieceCovariates AS
+# pieceCovariates (rowId = pieceId, covariateId, covariateValue), the person's baseline covariates (unless
+# `baseline` is FALSE: Cyclops parent rows hold them once per person) and the time-varying ones in effect on
+# the piece.
+.createPieceCovariates <- function(andromeda, baseline = TRUE) {
+  .andromedaExecute(andromeda, paste0("
+    CREATE TABLE pieceCovariates AS", if (baseline) "
     SELECT pieces.pieceId AS rowId,
       covariates.covariateId,
       covariates.covariateValue
     FROM pieces
     INNER JOIN covariates
       ON pieces.personRowId = covariates.rowId
-    UNION ALL
+    UNION ALL", "
     SELECT pieces.pieceId AS rowId,
       tvValues.covariateId,
       tvValues.covariateValue
     FROM pieces
     INNER JOIN tvValues
       ON pieces.personRowId = tvValues.rowId
-        AND pieces.entry BETWEEN tvValues.fromInterval AND tvValues.toInterval;")
+        AND pieces.entry BETWEEN tvValues.fromInterval AND tvValues.toInterval;"))
   invisible(NULL)
 }
 
