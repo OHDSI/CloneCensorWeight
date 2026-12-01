@@ -11,7 +11,10 @@ createCloneCensorWeightData(
   covariates = NULL,
   covariateRef = NULL,
   analysisRef = NULL,
-  metaData
+  metaData,
+  timeVaryingCovariates = NULL,
+  timeVaryingCovariateRef = NULL,
+  timeVaryingAnalysisRef = NULL
 )
 }
 \arguments{
@@ -37,7 +40,21 @@ or \code{NULL}.}
 \code{treatmentIds} (cohort IDs named by role: \code{treatment} and optionally
 \code{comparatorTreatment}).
 \code{populationSize} is set to the number of rows of \code{cohorts}; \code{outcomeIds} and
-\code{attrition} are created if absent.}
+\code{attrition} are created if absent. With time-varying covariates it must also
+contain \code{timeVaryingCovariates}, a list with \code{endDay} (the last day of the
+values) and \code{lagDays} (see \code{\link[=createTimeVaryingCovariateSettings]{createTimeVaryingCovariateSettings()}}).}
+
+\item{timeVaryingCovariates}{A data frame with columns \code{rowId}, \code{covariateId}, \code{startDay}, \code{endDay},
+and \code{covariateValue} (see \link{CloneCensorWeightData}), or \code{NULL} (the default) for
+data without time-varying covariates. The rows of one \code{rowId} and \code{covariateId}
+must not overlap, and \verb{0 <= startDay <= endDay <= metaData$timeVaryingCovariates$endDay}.}
+
+\item{timeVaryingCovariateRef}{A data frame with columns \code{covariateId}, \code{covariateName}, \code{analysisId},
+\code{conceptId}, \code{transform}, \code{isBinary}, and \code{source}, with a row for every
+covariate of \code{timeVaryingCovariates}. Required with \code{timeVaryingCovariates}.}
+
+\item{timeVaryingAnalysisRef}{A data frame with the columns of \code{analysisRef}, one row per analysis of
+\code{timeVaryingCovariateRef}. Required with \code{timeVaryingCovariates}.}
 }
 \value{
 An object of type \link{CloneCensorWeightData}.

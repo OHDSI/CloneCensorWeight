@@ -22,7 +22,12 @@ createFitCensoringModelsArgs(
   prior = Cyclops::createPrior("laplace", exclude = c(0), useCrossValidation = TRUE),
   control = Cyclops::createControl(noiseLevel = "silent", cvType = "auto", seed = 1,
     resetCoefficients = FALSE, fitter = "super", cvRepetitions = 3, startingVariance =
-    0.01)
+    0.01),
+  useTimeVaryingCovariates = FALSE,
+  penalizeCustomTimeVaryingCovariates = FALSE,
+  maxPieceInflation = 1.5,
+  pieceInflationAction = "reduceSample",
+  pieceStorage = "parentRows"
 )
 }
 \arguments{
@@ -118,6 +123,32 @@ variance than \code{fitter = "default"} and is faster. The fits still stop by
 Cyclops' \code{"gap"} criterion under its default \code{algorithm = "auto"}. Cox models
 are not affected. No \code{tolerance} is set, since under \code{"super"} a logistic
 fit ignores (and warns about) a tolerance given without a \code{convergenceType}.}
+
+\item{useTimeVaryingCovariates}{Use the time-varying covariates of the data in the censoring models?
+See details. The next four arguments apply only when it is \code{TRUE}.}
+
+\item{penalizeCustomTimeVaryingCovariates}{Penalize the covariates of
+\code{\link[=createTimeVaryingCovariate]{createTimeVaryingCovariate()}} by \code{prior}? By default they are not
+penalized.}
+
+\item{maxPieceInflation}{The fit budget of the models with time-varying covariates, as a
+multiple (1 or more) of the data the same fit without them holds at
+\code{maxCohortSizeForFitting} persons; \code{Inf} for no budget. There is no
+budget either with \code{maxCohortSizeForFitting = 0}. See details.}
+
+\item{pieceInflationAction}{What to do when a fit would exceed the budget: \code{"reduceSample"} (fit
+on a uniform sample of fewer persons, drawn with the seed of
+\code{control}) or \code{"stop"}.}
+
+\item{pieceStorage}{How the \code{"plr"} engine stores a person's baseline covariates when
+time-varying covariates split the person into pieces: \code{"parentRows"}
+(once per person; needs a Cyclops whose
+\code{\link[Cyclops:convertToCyclopsData]{Cyclops::convertToCyclopsData()}} has \code{parentCovariates}, otherwise
+the fit copies them, with a message once per session) or \code{"copied"}
+(on every piece, so the fit holds more values and the fit budget may
+reduce its sample). Both give the same model on the same persons.
+\code{"lr"} ignores it. The model's \code{timeVarying$diagnostics$pieceStorage}
+says which was used.}
 }
 \value{
 An object of type \code{FitCensoringModelsArgs}.
@@ -302,11 +333,62 @@ covariates; the time-basis columns are never penalized. The Cox model has no int
 Settings saved before \code{covariateTimeInteraction}, \code{postGraceModel}, \code{initiateWithinModel} and
 \code{graceRegime} existed load with \code{"day0"} (\code{"none"} for the Cox model), \code{"hazard"}, \code{"binary"} and
 \code{"binaryAtG"}.
+
+\strong{Time-varying covariates.} With \code{useTimeVaryingCovariates = TRUE}, the censoring models also use the
+time-varying covariates of the data (\code{timeVaryingCovariateSettings} in
+\code{\link[=createGetDbCloneCensorWeightDataArgs]{createGetDbCloneCensorWeightDataArgs()}}): the model of the decision of day \code{k} uses their values
+\code{L(k)} on that day, as main effects (\code{covariateTimeInteraction} acts on the baseline covariates only).
+The models assume that initiation depends on the history of the covariates only through these values,
+which encode history through the transforms of \code{\link[=createTimeVaryingCovariate]{createTimeVaryingCovariate()}}. Which models use them:
+\itemize{
+\item The initiation hazard models (pooled logistic, both engines) use \code{L(k)} on every day of their risk
+set, so the weights of \code{"neverInitiate"} strategies, and those of \code{"notInitiateWithin"} strategies
+with \code{postGraceModel = "hazard"}, adjust for them.
+\item With \code{graceRegime = "naturalGrace"}, the binary model at \code{G} uses \code{L(G)}, so the weights of
+\code{"initiateWithin"} strategies after \code{G} adjust for them.
+\item The binary models at \code{G} under \code{graceRegime = "binaryAtG"}, and that of \code{postGraceModel = "binary"},
+keep the baseline covariates: \code{L} would change the definition of that regime. The weights after \code{G} of
+their strategies are then not adjusted for the time-varying covariates, and \code{\link[=fitCensoringModels]{fitCensoringModels()}}
+warns.
+\item The numerator models of the stabilized weights do not use them.
+}
+
+Not available in this version (an error): the Cox model (\code{hazardModelType = "cox"}) for a strategy
+whose weights use the initiation hazard model; \code{initiateWithinModel = "hazard"} with \code{graceRegime = "binaryAtG"} for an \code{"initiateWithin"} strategy, whose weights after \code{G} would need the covariates after
+a person's start; and \code{varianceEstimator = "stackedSandwich"} in \code{\link[=createFitOutcomeModelArgs]{createFitOutcomeModelArgs()}}.
+\code{useCovariates} governs the baseline covariates only; \code{includeCovariateIds} and \code{excludeCovariateIds}
+apply to the baseline and time-varying covariates alike. The covariates of
+\code{\link[=createTimeVaryingCovariate]{createTimeVaryingCovariate()}} are not penalized by \code{prior} unless
+\code{penalizeCustomTimeVaryingCovariates = TRUE}; the FeatureExtraction ones are, like the baseline
+covariates.
+
+Time-varying covariates change the assumption of the weights (confounders may change after day 0 if
+they are recorded), not the estimand. Censoring at the end of observation, and by death with
+\code{competingEvents = "none"}, is still not weighted, so it stays informative when it depends on the
+time-varying covariates.
+
+A pooled logistic model with time-varying covariates holds more data: \code{"plr"} splits each person into
+pieces on which the covariates are constant, and \code{"lr"} adds their values to its rows. The fit budget
+keeps a fit's data within \code{maxPieceInflation} times what the same fit without them holds at
+\code{maxCohortSizeForFitting} persons (there is no budget with \code{maxPieceInflation = Inf} or
+\code{maxCohortSizeForFitting = 0}): when a fit would exceed it, \code{pieceInflationAction = "reduceSample"}
+fits on a smaller uniform sample of persons (with a message), and \code{"stop"} stops. Each engine counts its
+own data (one row per person or piece for \code{"plr"}, one per person and interval for \code{"lr"}), so under
+the budget the two engines can fit different samples. With \code{pieceStorage = "parentRows"} (the default),
+\code{"plr"} stores each person's baseline covariates once rather than on every piece (Cyclops parent rows).
+The budget's definition and default are the same either way: it counts the values a fit holds, so with
+parent rows (baseline values once per person) it rarely acts.
+
+Settings saved before these four arguments existed load with time-varying covariates off, and settings
+saved with them on before \code{pieceStorage} existed load with \code{pieceStorage = "copied"}, the storage they
+were fit with. When off, the five are stored as \code{NULL}, so the settings of analyses without
+time-varying covariates are unchanged.
 }
 \examples{
 args <- createFitCensoringModelsArgs(hazardModelType = "cox")
 args <- createFitCensoringModelsArgs(covariateTimeInteraction = "none", postGraceModel = "binary")
 args <- createFitCensoringModelsArgs(initiateWithinModel = "hazard")
 args <- createFitCensoringModelsArgs(graceRegime = "naturalGrace")
+args <- createFitCensoringModelsArgs(graceRegime = "naturalGrace", useTimeVaryingCovariates = TRUE)
 
 }

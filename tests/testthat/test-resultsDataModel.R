@@ -9,6 +9,9 @@ definitionTables <- c("ccw_analysis", "ccw_strategy", "ccw_target_treatment", "c
 # Tables with rows only for analyses with varianceEstimator = "stackedSandwich", which the Eunomia runs do
 # not use: header-only there.
 stackedOnlyTables <- c("ccw_variance_diagnostics", "ccw_variance_model_diagnostics")
+# Tables with rows only for analyses whose data have time-varying covariates, which the Eunomia runs do not
+# have: header-only there too.
+headerOnlyTables <- c(stackedOnlyTables, "ccw_time_varying_balance")
 
 quietly <- function(expr) {
   value <- NULL
@@ -235,6 +238,98 @@ test_that("The stacked-sandwich variance diagnostics are exported, keyed as ccw_
   expect_equal(countRows(connection, "ccw_variance_model_diagnostics"), nrow(modelRows))
 })
 
+test_that("Time-varying covariates: structural zeros are exported as null coefficients", {
+  outputFolder <- tempfile()
+  dir.create(outputFolder)
+  on.exit(unlink(outputFolder, recursive = TRUE))
+  # A hazard model with time-varying covariates 1950 (a structural zero) and 2950, one with them and an
+  # intercept of -Inf (kept, as without them), and a model without them:
+  saveRDS(list(
+    list(strategyId = 1L, kind = "hazard", coefficients = c("(Intercept)" = -3, "1950" = -Inf, "2950" = 0.4), timeVarying = list(covariateIds = c(2950, 1950))),
+    list(strategyId = 2L, kind = "hazard", coefficients = c("(Intercept)" = -Inf, "8507001" = 0.2))
+  ), file.path(outputFolder, "CensModel_l1_s1_m1_t4_tr1_c2.rds"))
+  saveRDS(list(
+    list(strategyId = 1L, kind = "hazard", coefficients = c("(Intercept)" = -Inf), timeVarying = list(covariateIds = numeric(0)))
+  ), file.path(outputFolder, "CensModel_l2_s1_m1_t4_tr1_c2.rds"))
+  reference <- tibble(
+    analysisId = 1:2, targetTreatmentId = 5, outcomeId = 3, targetStrategyId = 7L, comparatorStrategyId = 8L, outcomeOfInterest = TRUE,
+    censoringModelFile = c("CensModel_l1_s1_m1_t4_tr1_c2.rds", "CensModel_l2_s1_m1_t4_tr1_c2.rds")
+  )
+  quietly(.exportCensoringModels(outputFolder, reference, outputFolder, "db"))
+  exported <- readr::read_csv(file.path(outputFolder, "ccw_censoring_model.csv"), col_types = readr::cols())
+  expect_equal(exported$analysis_id, c(1, 1, 1, 1, 1, 2))
+  expect_equal(exported$strategy_id, c(7, 7, 7, 8, 8, 7))
+  expect_equal(exported$covariate_id, c(NA, 1950, 2950, NA, 8507001, NA))
+  expect_equal(exported$coefficient, c(-3, NA, 0.4, -Inf, 0.2, -Inf))
+})
+
+test_that("The time-varying balance is exported for the outcomes of interest, with small cells censored, and uploads", {
+  skip_if_not_installed("RSQLite")
+  skip_if_not_installed("zip")
+  outputFolder <- tempfile()
+  dir.create(outputFolder)
+  on.exit(unlink(outputFolder, recursive = TRUE))
+  # computeTimeVaryingBalance() of the censoring models of analysis 1 (strategies by position); those of
+  # analysis 2 have none (data without time-varying covariates):
+  saveRDS(tibble(
+    strategyId = 1:2, model = "hazard", dayBandStart = 0L, dayBandEnd = c(0L, 6L), covariateId = 1950,
+    personsAtRisk = c(100L, 40L), personsFollowers = c(90L, 3L), personDaysAtRisk = c(100, 200), personDaysFollowers = c(90, 4),
+    personsNonZeroAtRisk = c(20L, 10L), personsNonZeroFollowers = c(18L, 2L), meanBeforeAtRisk = c(0.2, 0.1), meanBeforeFollowers = c(0.03, 0.5), meanAfterAtRisk = c(0.2, 0.04), meanAfterFollowers = c(0.21, 2),
+    stdDiffBefore = c(-0.1, 0.3), stdDiffAfter = c(0.01, 0.02)
+  ), file.path(outputFolder, "TvBalance_l1_s1_m1_t4_tr1_c2.rds"))
+  reference <- tibble(
+    analysisId = c(1L, 1L, 2L), targetTreatmentId = 5, outcomeId = c(3, 101, 3), targetStrategyId = 7L, comparatorStrategyId = 8L,
+    outcomeOfInterest = c(TRUE, FALSE, TRUE),
+    censoringModelFile = c("CensModel_l1_s1_m1_t4_tr1_c2.rds", "CensModel_l1_s1_m1_t4_tr1_c2.rds", "CensModel_l2_s1_m2_t4_tr1_c2.rds")
+  )
+  fileName <- quietly(.exportTimeVaryingBalance(outputFolder, reference, outputFolder, "db", minCellCount = 5))
+  exported <- readr::read_csv(file.path(outputFolder, fileName), col_types = readr::cols())
+  expect_equal(colnames(exported), specifications$columnName[specifications$tableName == "ccw_time_varying_balance"])
+  expect_equal(exported$analysis_id, c(1, 1))
+  expect_equal(exported$outcome_id, c(3, 3))
+  expect_equal(exported$strategy_id, c(7, 8))
+  # Counts below 5 are censored, and means below 5 divided by the persons of their group, or of a group
+  # with 1-4 persons with the covariate non-zero:
+  expect_equal(exported$persons_at_risk, c(100, 40))
+  expect_equal(exported$persons_followers, c(90, -5))
+  expect_equal(exported$person_days_followers, c(90, -5))
+  expect_equal(exported$mean_before_at_risk, c(0.2, -5 / 40), tolerance = 1e-10)
+  expect_equal(exported$mean_after_at_risk, c(0.2, -5 / 40), tolerance = 1e-10)
+  expect_equal(exported$mean_before_followers, c(-5 / 90, -5 / 3), tolerance = 1e-10)
+  expect_equal(exported$mean_after_followers, c(0.21, -5 / 3), tolerance = 1e-10)
+  expect_equal(exported$std_diff_after, c(0.01, 0.02), tolerance = 1e-10)
+
+  # The DDL takes them:
+  connectionDetails <- newSqlite()
+  quietly(createResultsDataModel(connectionDetails, databaseSchema = "main"))
+  zipFile <- file.path(outputFolder, "Results_db.zip")
+  DatabaseConnector::createZipFile(zipFile, files = file.path(outputFolder, fileName), rootFolder = outputFolder)
+  quietly(uploadResults(connectionDetails, schema = "main", zipFileName = zipFile, purgeSiteDataBeforeUploading = FALSE))
+  connection <- DatabaseConnector::connect(connectionDetails)
+  on.exit(DatabaseConnector::disconnect(connection), add = TRUE)
+  expect_equal(countRows(connection, "ccw_time_varying_balance"), 2)
+})
+
+test_that("A time-varying balance mean that one person carries is censored", {
+  # 100 persons at risk in days 0-29, 99 of them on day 0 only and one on all 30 days with the covariate:
+  # its mean over the person-days at risk, 30 / 129, is above 5 / 100, but comes from one person.
+  model <- list(
+    kind = "hazard", modelType = "logistic", horizon = 29L, timeBasis = list(intervalLength = 1L), coefficients = c("(Intercept)" = -4),
+    predictions = tibble(rowId = 1:100, lastDay = c(rep(0, 99), 29), inFit = TRUE, y = 0, linearPredictor = 0),
+    intervals = tibble(startDay = 0:29, endDay = 0:29, baseline = -4)
+  )
+  ref <- tibble(covariateId = 1950, transform = "everSinceIndex")
+  data <- Andromeda::andromeda(timeVaryingCovariates = tibble(rowId = 100L, covariateId = 1950, startDay = 0L, endDay = 29L, covariateValue = 1))
+  on.exit(close(data))
+  attr(data, "metaData") <- list(timeVaryingCovariates = list(endDay = 29L, lagDays = 1L))
+  balance <- dplyr::mutate(.hazardTimeVaryingBalance(model, 29L, 0L, data, ref), strategyId = 1L, .before = 1)
+  expect_equal(c(balance$personsAtRisk, balance$personDaysAtRisk, balance$personsNonZeroAtRisk, balance$personsNonZeroFollowers), c(100, 129, 1, 1))
+  expect_equal(balance$meanBeforeAtRisk, 30 / 129)
+  exported <- .tidyTimeVaryingBalance(balance, minCellCount = 5)
+  expect_equal(unlist(exported[, c("meanBeforeAtRisk", "meanAfterAtRisk", "meanBeforeFollowers", "meanAfterFollowers")], use.names = FALSE), rep(-5 / 100, 4))
+  expect_equal(.tidyTimeVaryingBalance(balance, minCellCount = 1)$meanBeforeAtRisk, 30 / 129)
+})
+
 test_that("createResultsDataModel creates the specified tables, and migrations run from an empty schema", {
   skip_if_not_installed("RSQLite")
   connectionDetails <- newSqlite()
@@ -305,10 +400,10 @@ test_that("The shipped Results_Eunomia.zip has the specified columns and uploads
   quietly(uploadResults(connectionDetails, schema = "main", zipFileName = zipFile, purgeSiteDataBeforeUploading = FALSE))
   connection <- DatabaseConnector::connect(connectionDetails)
   on.exit(DatabaseConnector::disconnect(connection), add = TRUE)
-  for (tableName in setdiff(unique(specifications$tableName), stackedOnlyTables)) {
+  for (tableName in setdiff(unique(specifications$tableName), headerOnlyTables)) {
     expect_true(countRows(connection, tableName) > 0, info = tableName)
   }
-  for (tableName in stackedOnlyTables) {
+  for (tableName in headerOnlyTables) {
     expect_equal(countRows(connection, tableName), 0, info = tableName)
   }
   expect_equal(
@@ -403,7 +498,7 @@ test_that("exportToCsv writes every table with exactly the specified columns", {
       info = tableName
     )
     data <- readExported(exportFolder, tableName)
-    expect_equal(nrow(data) > 0, !tableName %in% stackedOnlyTables, info = tableName)
+    expect_equal(nrow(data) > 0, !tableName %in% headerOnlyTables, info = tableName)
     # Primary keys are unique and complete:
     keys <- specifications$columnName[specifications$tableName == tableName & specifications$primaryKey == "Yes"]
     expect_false(anyDuplicated(data[, keys]) > 0, info = tableName)

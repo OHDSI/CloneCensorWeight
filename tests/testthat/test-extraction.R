@@ -102,6 +102,7 @@ test_that("Extraction stores the metaData of the contract", {
   expect_equal(metaData$priorUseLookback, 365)
   expect_named(metaData$attrition, c("description", "targetPersons", "comparatorPersons", "targetExposures", "comparatorExposures"))
   expect_setequal(names(defaultData), c("cohorts", "outcomes", "treatments", "covariates", "covariateRef", "analysisRef"))
+  expect_null(metaData$timeVaryingCovariates)
   # Column types as in the contract (checks NAs too)
   expect_silent(CloneCensorWeight:::.checkColumns(defaultData$cohorts, CloneCensorWeight:::.cohortsColumns, "cohorts", nullable = "daysToDeath"))
   expect_silent(CloneCensorWeight:::.checkColumns(defaultData$treatments, CloneCensorWeight:::.treatmentsColumns, "treatments"))
@@ -473,6 +474,108 @@ test_that("Saved data loads as CloneCensorWeightData", {
   expect_true(isCloneCensorWeightData(loaded))
   expect_equal(collectCohorts(loaded), defaultExpected$cohorts)
   expect_equal(attr(loaded, "metaData")$treatmentIds, c(treatment = 102, comparatorTreatment = 103))
+})
+
+test_that("Time-varying covariates: intervals of every transform, truncation, FeatureExtraction source, IDs (plan T3)", {
+  # Person A (row 1) and person B (observation ends on the index date): records of
+  # extractionTimeVaryingRecords, inserted here (no other test uses these concepts)
+  cohorts <- collectCohorts(defaultData)
+  rowA <- 1L
+  rowB <- cohorts$rowId[cohorts$daysToObsEnd == 0][1]
+  insertTimeVaryingRecords(connection, data.frame(
+    role = c("A", "B"),
+    personId = as.numeric(cohorts$personId[c(rowA, rowB)]),
+    indexDate = cohorts$cohortStartDate[c(rowA, rowB)]
+  ))
+  endDay <- 60
+  covariates <- list(
+    createTimeVaryingCovariate(1, "Viral sinusitis", domain = "condition", conceptIds = 40481087, addDescendants = FALSE),
+    createTimeVaryingCovariate(2, "MI in the last 7 days", domain = "condition", conceptIds = 4329847, transform = "withinLast", windowDays = 7),
+    createTimeVaryingCovariate(3, "Furosemide", domain = "drug", conceptIds = 956874, transform = "current"),
+    createTimeVaryingCovariate(4, "Emergency visit", domain = "visit", conceptIds = 9203, addDescendants = FALSE, transform = "current"),
+    createTimeVaryingCovariate(5, "Heart rate measured", domain = "measurement", conceptIds = 3027018),
+    createTimeVaryingCovariate(6, "Heart rate", domain = "measurement", conceptIds = 3027018, transform = "lastValue"),
+    createTimeVaryingCovariate(7, "Heart rate 125-145", domain = "measurement", conceptIds = 3027018, transform = "lastValueInRange", valueRange = c(125, 145)),
+    createTimeVaryingCovariate(8, "Heart rate 140 or more", domain = "measurement", conceptIds = 3027018, valueRange = c(140, Inf))
+  )
+  settings <- createTimeVaryingCovariateSettings(
+    covariates = covariates,
+    temporalCovariateSettings = FeatureExtraction::createTemporalSequenceCovariateSettings(
+      useConditionOccurrence = TRUE,
+      timePart = "day",
+      timeInterval = 1,
+      sequenceStartDay = 0,
+      sequenceEndDay = endDay,
+      includedCovariateConceptIds = 40481087
+    ),
+    endDay = endDay
+  )
+  # The drug of covariate 3 is excluded from the baseline covariates
+  args <- createGetDbCloneCensorWeightDataArgs(
+    covariateSettings = FeatureExtraction::createCovariateSettings(
+      useDemographicsGender = TRUE,
+      useDemographicsAgeGroup = TRUE,
+      excludedCovariateConceptIds = 956874
+    ),
+    timeVaryingCovariateSettings = settings
+  )
+  warnings <- character(0)
+  data <- withCallingHandlers(extractQuietly(args, connection = connection), warning = function(w) {
+    warnings <<- c(warnings, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  })
+  on.exit(close(data))
+  expect_match(warnings, "Time-varying covariate\\(s\\) 3 \\(Furosemide\\) use concepts that are excluded", all = TRUE)
+  expect_equal(nrow(DatabaseConnector::querySql(connection, "SELECT name FROM sqlite_temp_master WHERE name NOT LIKE 'sqlite%';")), 0)
+  expect_true(CloneCensorWeight:::.checkTimeVaryingCovariates(data))
+
+  # Lag 1: a record of day d acts from day d + 1. The record of day -5 is not used by everSinceIndex,
+  # the one of day -3 fills the 7-day window from day 0, the visit of days -1..2 is current on days
+  # 0..3, the drug exposures of days 5..7 and 10..12 leave a gap, and the value of day -40 is outside the
+  # 30-day lookback; day 5 has two values (mean 135).
+  expected <- data.frame(
+    rowId = rowA,
+    covariateId = c(1950, 2950, 3950, 3950, 4950, 5950, 6950, 6950, 6950, 6950, 7950, 8950, 40481087151),
+    startDay = c(4L, 0L, 6L, 11L, 0L, 3L, 0L, 3L, 6L, 10L, 6L, 3L, 4L),
+    endDay = c(60L, 9L, 8L, 13L, 3L, 60L, 2L, 5L, 9L, 60L, 9L, 60L, 60L),
+    covariateValue = c(1, 1, 1, 1, 1, 1, 100, 150, 135, 120, 1, 1, 1)
+  )
+  intervals <- as.data.frame(collect(data$timeVaryingCovariates))
+  expect_equal(rowsOf(data$timeVaryingCovariates, rowA), expected)
+  # Person B's record of day 1 is after the end of observation, for both sources
+  expect_equal(nrow(rowsOf(data$timeVaryingCovariates, rowB)), 0)
+  counts <- attr(data, "metaData")$timeVaryingCovariates$counts$analyses
+  expect_gt(counts$rawRows[counts$analysisId == 151], counts$events[counts$analysisId == 151])
+  # The FeatureExtraction covariate (analysis 101 + 50) equals the custom one of the same concept
+  sameConcept <- function(covariateId) {
+    x <- intervals[intervals$covariateId == covariateId, c("rowId", "startDay", "endDay")]
+    rownames(x) <- NULL
+    return(x)
+  }
+  expect_gt(nrow(sameConcept(1950)), 1)
+  expect_equal(sameConcept(40481087151), sameConcept(1950))
+
+  ref <- collect(data$timeVaryingCovariateRef)
+  expect_equal(ref$covariateId, c(1:8 * 1000 + 950, 40481087151))
+  expect_equal(ref$transform[ref$covariateId == 6950], "lastValue")
+  expect_equal(ref$source, rep(c("custom", "featureExtraction"), c(8, 1)))
+  analysisRef <- collect(data$timeVaryingAnalysisRef)
+  expect_equal(analysisRef$analysisId, c(950, 151))
+  expect_equal(analysisRef$endDay, c(endDay, endDay))
+  expect_equal(attr(data, "metaData")$timeVaryingCovariates[c("endDay", "lagDays")], list(endDay = 60L, lagDays = 1L))
+})
+
+test_that("Time-varying analysis IDs must differ from the baseline ones", {
+  # Analysis 3 is the baseline age group
+  args <- createGetDbCloneCensorWeightDataArgs(
+    covariateSettings = extractionCovariateSettings(),
+    timeVaryingCovariateSettings = createTimeVaryingCovariateSettings(
+      covariates = list(createTimeVaryingCovariate(1, "Viral sinusitis", domain = "condition", conceptIds = 40481087)),
+      analysisId = 3,
+      endDay = 60
+    )
+  )
+  expect_error(extractQuietly(args, connection = connection), "Time-varying analysis ID\\(s\\) 3 are also baseline analysis IDs")
 })
 
 close(defaultData)

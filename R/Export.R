@@ -49,7 +49,17 @@
 #'   coefficients) and `ccw_censoring_model_dist` (the density of the predicted probability of
 #'   starting the treatment, from [computePositivity()]), `ccw_weight_dist` (from
 #'   [computeWeightSummary()]) and `ccw_cumulative_incidence` (from [computeCumulativeIncidence()]).
-#' - `ccw_covariate` and `ccw_covariate_analysis`: the covariates of each analysis.
+#' - `ccw_covariate` and `ccw_covariate_analysis`: the covariates of each analysis, including the
+#'   time-varying covariates of its data (see [createTimeVaryingCovariateSettings()]), whose covariate
+#'   and analysis IDs differ from those of the baseline covariates. The coefficients of the time-varying
+#'   covariates of the censoring models that use them (`useTimeVaryingCovariates = TRUE` in
+#'   [createFitCensoringModelsArgs()]) are terms of `ccw_censoring_model`; a structural zero (the
+#'   non-zero level of a covariate without initiations, whose coefficient is `-Inf` and hazard 0) has a
+#'   null coefficient.
+#' - `ccw_time_varying_balance`: for the outcomes of interest of analyses whose data have time-varying
+#'   covariates, [computeTimeVaryingBalance()] of the censoring models, which [runCcwAnalyses()] computes
+#'   once per censoring-model file. Other analyses have no rows in it, so the file of a site without
+#'   time-varying covariates has only its header.
 #'
 #' Strategies are identified by their `strategyId` (see [createTreatmentStrategy()]): tables per
 #' strategy have `strategy_id`, and tables that compare the two strategies of an analysis have
@@ -58,7 +68,12 @@
 #' To preserve privacy, counts in the columns flagged `minCellCount` in the specifications that are
 #' greater than 0 and smaller than `minCellCount` are written as `-minCellCount`, as in CohortMethod.
 #' Means of the covariate balance are censored likewise, at `minCellCount` divided by the number of
-#' clones they are computed on.
+#' clones they are computed on, and those of `ccw_time_varying_balance` at `minCellCount` divided by the
+#' number of persons of their group (at risk, or following the strategy). Since the latter are means over
+#' person-days, which one person can dominate, the means of a group in which fewer than `minCellCount`
+#' persons (but at least one) have a non-zero value of the covariate on one of their person-days in the
+#' band are also censored, whatever their value, and written as `-minCellCount` divided by the persons of
+#' the group.
 #'
 #' @param outputFolder The folder where [runCcwAnalyses()] generated all results.
 #' @param exportFolder The folder where the CSV files and the zip file will be written.
@@ -119,6 +134,7 @@ exportToCsv <- function(outputFolder,
     .exportDiagnosticsSummary(outputFolder, targetTreatment, strategyIds, exportFolder, databaseId),
     .exportCovariateBalance(outputFolder, reference, specifications, exportFolder, databaseId, minCellCount),
     .exportCensoringModels(outputFolder, reference, exportFolder, databaseId),
+    .exportTimeVaryingBalance(outputFolder, reference, exportFolder, databaseId, minCellCount),
     .exportFromOutcomeModels(outputFolder, reference, exportFolder, databaseId, minCellCount)
   )
 
@@ -285,6 +301,17 @@ exportToCsv <- function(outputFolder,
       dplyr::select("covariateId", "covariateName", covariateAnalysisId = "analysisId") |>
       dplyr::collect() |>
       dplyr::cross_join(analysisIds)
+    # The time-varying covariates, whose covariate and analysis IDs differ from the baseline ones:
+    if ("timeVaryingCovariateRef" %in% names(data)) {
+      covariateAnalysis[[length(covariateAnalysis) + 1]] <- data$timeVaryingAnalysisRef |>
+        dplyr::select(covariateAnalysisId = "analysisId", covariateAnalysisName = "analysisName") |>
+        dplyr::collect() |>
+        dplyr::cross_join(analysisIds)
+      covariates[[length(covariates) + 1]] <- data$timeVaryingCovariateRef |>
+        dplyr::select("covariateId", "covariateName", covariateAnalysisId = "analysisId") |>
+        dplyr::collect() |>
+        dplyr::cross_join(analysisIds)
+    }
     close(data)
   }
   covariateAnalysis <- dplyr::bind_rows(covariateAnalysis)
@@ -455,12 +482,19 @@ exportToCsv <- function(outputFolder,
     coefficients <- dplyr::bind_rows(lapply(readRDS(file.path(outputFolder, censoringModelFile)), function(model) {
       dplyr::bind_rows(lapply(c(list(model), if (is.null(model$postGrace)) list() else list(model$postGrace)), function(fit) {
         coefficients <- fit$coefficients[!is.na(fit$coefficients) & fit$coefficients != 0]
+        coefficient <- as.numeric(coefficients)
+        # In a model with time-varying covariates, a covariate's structural zero (coefficient -Inf, a
+        # hazard of 0) is written as null, as the upload would make it. Other terms, such as an intercept
+        # of -Inf or Inf, are written as in a model without them:
+        if (!is.null(fit$timeVarying)) {
+          coefficient[names(coefficients) %in% as.character(fit$timeVarying$covariateIds) & coefficient == -Inf] <- NA
+        }
         tibble(
           position = rep(as.integer(model$strategyId), length(coefficients)),
           model = rep(fit$kind, length(coefficients)),
           term = names(coefficients),
           covariateId = suppressWarnings(as.numeric(sub(":.*$", "", names(coefficients)))),
-          coefficient = as.numeric(coefficients)
+          coefficient = coefficient
         )
       }))
     }))
@@ -478,6 +512,81 @@ exportToCsv <- function(outputFolder,
     }))
   })
   return(.writeToCsv(dplyr::bind_rows(models), "ccw_censoring_model", exportFolder))
+}
+
+# Time-varying covariate balance ---------------------------------------------------------------------
+
+# ccw_time_varying_balance: the computeTimeVaryingBalance() of each censoring-model file whose data have
+# time-varying covariates, which runCcwAnalyses() computes once per file (TvBalance_ files), written for
+# the outcomes of interest, as ccw_censoring_model. Other files have none, so the table can have only its
+# header.
+.exportTimeVaryingBalance <- function(outputFolder, reference, exportFolder, databaseId, minCellCount) {
+  message("- ccw_time_varying_balance table")
+  reference <- reference[reference$outcomeOfInterest, ]
+  balances <- lapply(unique(reference$censoringModelFile), function(censoringModelFile) {
+    balanceFile <- file.path(outputFolder, .timeVaryingBalanceFile(censoringModelFile))
+    if (!file.exists(balanceFile)) {
+      return(NULL)
+    }
+    balance <- .tidyTimeVaryingBalance(readRDS(balanceFile), minCellCount)
+    rows <- reference[reference$censoringModelFile == censoringModelFile, ]
+    dplyr::bind_rows(lapply(seq_len(nrow(rows)), function(i) {
+      balance |>
+        dplyr::mutate(
+          databaseId = !!databaseId,
+          analysisId = as.integer(rows$analysisId[i]),
+          targetTreatmentId = rows$targetTreatmentId[i],
+          outcomeId = rows$outcomeId[i],
+          strategyId = .strategyIdOf(rows[i, ], .data$position)
+        ) |>
+        dplyr::select(-"position")
+    }))
+  })
+  return(.writeToCsv(dplyr::bind_rows(balances), "ccw_time_varying_balance", exportFolder))
+}
+
+# The rows of computeTimeVaryingBalance() in the columns of ccw_time_varying_balance (`position` is the
+# strategy's position, 1 target and 2 comparator), with the counts censored at minCellCount and each mean
+# at minCellCount divided by the persons of its group, as the means of the covariate balance
+# (.tidyBalance()). A mean over person-days can come from one person (with 99 persons at risk for a day
+# and one for 30 days with the covariate, it is 30 / 129), so the means of a group in which fewer than
+# minCellCount persons (but some) have the covariate non-zero are also censored, written as that minimum.
+.tidyTimeVaryingBalance <- function(balance, minCellCount) {
+  fewAtRisk <- balance$personsNonZeroAtRisk > 0 & balance$personsNonZeroAtRisk < minCellCount
+  fewFollowers <- balance$personsNonZeroFollowers > 0 & balance$personsNonZeroFollowers < minCellCount
+  balance <- tibble(
+    position = as.integer(balance$strategyId),
+    dayBandStart = as.integer(balance$dayBandStart),
+    dayBandEnd = as.integer(balance$dayBandEnd),
+    covariateId = balance$covariateId,
+    personsAtRisk = balance$personsAtRisk,
+    personsFollowers = balance$personsFollowers,
+    personDaysAtRisk = balance$personDaysAtRisk,
+    personDaysFollowers = balance$personDaysFollowers,
+    meanBeforeAtRisk = balance$meanBeforeAtRisk,
+    meanBeforeFollowers = balance$meanBeforeFollowers,
+    meanAfterAtRisk = balance$meanAfterAtRisk,
+    meanAfterFollowers = balance$meanAfterFollowers,
+    stdDiffBefore = balance$stdDiffBefore,
+    stdDiffAfter = balance$stdDiffAfter
+  )
+  atRiskMinimum <- minCellCount / balance$personsAtRisk
+  followersMinimum <- minCellCount / balance$personsFollowers
+  balance <- balance |>
+    .enforceMinCellValue("meanBeforeAtRisk", atRiskMinimum, silent = TRUE) |>
+    .enforceMinCellValue("meanAfterAtRisk", atRiskMinimum, silent = TRUE) |>
+    .enforceMinCellValue("meanBeforeFollowers", followersMinimum, silent = TRUE) |>
+    .enforceMinCellValue("meanAfterFollowers", followersMinimum, silent = TRUE)
+  for (field in c("meanBeforeAtRisk", "meanAfterAtRisk")) {
+    balance[[field]][fewAtRisk] <- -atRiskMinimum[fewAtRisk]
+  }
+  for (field in c("meanBeforeFollowers", "meanAfterFollowers")) {
+    balance[[field]][fewFollowers] <- -followersMinimum[fewFollowers]
+  }
+  for (field in c("personsAtRisk", "personsFollowers", "personDaysAtRisk", "personDaysFollowers")) {
+    balance <- .enforceMinCellValue(balance, field, minCellCount, silent = TRUE)
+  }
+  return(balance)
 }
 
 # Tables from the outcome model files ----------------------------------------------------------------

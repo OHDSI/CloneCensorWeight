@@ -88,6 +88,17 @@ day-0 initiation parameters. Under DGP \code{"a"}, the truths of strategies with
 strategies with G up to \code{graceEnd} do not depend on the day-0 parameters. Under DGP \code{"b"}, the
 \code{initiateWithin} truths depend on them under both grace regimes.
 
+With a time-varying confounder (\code{timeVaryingConfounder} of \code{\link[=simulateCloneCensorWeightData]{simulateCloneCensorWeightData()}}), each
+strategy is simulated in the same way along its own path: the confounder's onset follows the
+strategy's treatment path (its hazard changes the day after the start), the start days that a
+strategy leaves to the natural course depend on the confounder, and the outcome and death hazards
+depend on both. \code{graceRegime = "binaryAtG"} stops with an error then (when \code{strategies} has an
+\code{initiateWithin} strategy): it assigns start days drawn from those of persons with the same baseline
+covariates, which no rule applied day by day expresses once a confounder changes after day 0. With a
+confounder whose onset depends on the treatment (\code{treatmentCoefficient} not 0), the start day changes
+the onset and through it later hazards, so the invariances of DGP \code{"a"} above (the same truth under
+both regimes; truths that do not depend on the initiation process) do not hold.
+
 With \code{riskStart = 0} the risks count outcomes from day 0 (the index date), the estimands of analyses
 with \code{riskStart = 0}. An analysis with \code{riskStart = r > 0} (with CohortMethod's default removal of
 persons with the outcome before \code{riskStart}, and with the clones of persons who die before
@@ -98,7 +109,10 @@ probability of the outcome or death on days 0 to r - 1, the mean over X of
 \code{1 - ((1 - hY(X)) (1 - hD(X)))^r}, with \code{hY} and \code{hD} the untreated daily outcome and death hazards.
 This holds when the treatment changes no hazard before day r under any strategy: always for
 \code{riskStart = 1}, and for \code{riskStart <= graceEnd + 1} under DGP \code{"a"}. Other values stop with an
-error.
+error. With a time-varying confounder, \code{p} is the share of the simulated persons with the outcome or
+death on days 0 to r - 1 when nobody starts (the hazards change with the confounder), and with
+\code{treatmentCoefficient} not 0 the treatment changes hazards from day 2 on (a start on day 0 changes the
+onset from day 1 on, which changes the other hazards from day 2 on), so \code{riskStart} is at most 2.
 }
 \examples{
 data <- simulateCloneCensorWeightData(n = 100, seed = 1)

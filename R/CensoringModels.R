@@ -177,6 +177,35 @@
 #'   `graceRegime = "naturalGrace"`); and `early` (with `graceStart > 0` and
 #'   `initiateWithinModel = "binary"`), the initiation hazard model through `graceStart - 1`, a list
 #'   with the elements of a hazard model above.
+#' - `timeVarying` (only in models that use time-varying covariates, with `useTimeVaryingCovariates =
+#'   TRUE` in [createFitCensoringModelsArgs()]: the pooled logistic hazard models, and the binary model
+#'   at `G` under `graceRegime = "naturalGrace"`): a list with `covariateIds` (the time-varying covariates
+#'   in the model) and `diagnostics`, whose `levels` table gives, per covariate that is not penalized and
+#'   level (`"nonZero"`, `"zero"`), the person-intervals and initiations of a hazard model (persons and
+#'   starters on day `G` of the binary model). In a hazard model, a non-zero level in which nobody
+#'   initiates is a structural zero: its person-intervals leave the fit, with a hazard of 0 (coefficient
+#'   `-Inf`); a level in which everybody initiates, or a zero level in which nobody does (every initiation
+#'   has the covariate non-zero), stops the fit, or with `stopOnError = FALSE` leaves the covariate out
+#'   (remedies: `excludeCovariateIds`, or `penalizeCustomTimeVaryingCovariates = TRUE`). With the
+#'   indicator time basis (one parameter per interval), a binary covariate whose levels pass these checks
+#'   but that is separated within the intervals (in every interval either nobody with it zero initiates or
+#'   everyone at risk with it non-zero does, the same the other way round, or it takes one value within
+#'   every interval) has no finite coefficient either, and stops in the same way. The checks are
+#'   repeated on the person-intervals that remain after a structural zero leaves. When the model is fit on
+#'   a sample (`maxCohortSizeForFitting`, `maxPieceInflation`) and such a level does not hold in the whole
+#'   risk set, the model is fit on the whole risk set (with a message) when its budget allows, and
+#'   otherwise this stops in the same way. In the binary model at `G`, the persons of a level (zero or
+#'   non-zero) in which nobody starts leave its fit with a probability of 0, and those of a level in which
+#'   everybody starts with 1, again until no level of the remaining persons is separated. Hazard models
+#'   also have `predictions`, a tibble `rowId, fromInterval, toInterval, value` with the time-varying part
+#'   of the linear predictor of every person of the risk set on the intervals `fromInterval..toInterval`
+#'   (up to the person's last interval at risk; non-zero values only), which the linear predictor of
+#'   interval `k` adds; and the `diagnostics` `piecesPerPerson` (mean and maximum, `"plr"`),
+#'   `pieceStorage` (`"plr"`: `"parentRows"` or `"copied"`, how the fit stored the baseline covariates, see
+#'   `pieceStorage` in [createFitCensoringModelsArgs()]),
+#'   `cyclopsValues` and `cyclopsValuesWithoutTimeVarying` (the values of the fit with and without them,
+#'   counted for its budget, see `maxPieceInflation`), `fitSample` (the persons before and after the
+#'   budget) and `predictionRows`.
 #'
 #' The `metaData` attribute holds the outcome ID, same-day ordering, competing events, strategies and
 #' the settings.
@@ -250,9 +279,27 @@ fitCensoringModels <- function(clones,
     }
   }
   .checkInitiateWithinHazardGrid(strategies, fitCensoringModelsArgs)
+  useTimeVarying <- isTRUE(fitCensoringModelsArgs$useTimeVaryingCovariates)
+  if (useTimeVarying) {
+    if (!"timeVaryingCovariates" %in% names(cloneCensorWeightData)) {
+      stop("useTimeVaryingCovariates = TRUE, but the data have no time-varying covariates: extract them with timeVaryingCovariateSettings in createGetDbCloneCensorWeightDataArgs()")
+    }
+    .checkTimeVaryingStrategies(strategies, fitCensoringModelsArgs)
+    # The reweight bootstrap's replicates use the data the full-data fit checked:
+    if (is.null(refit)) {
+      .checkTimeVaryingCovariates(cloneCensorWeightData)
+    }
+  }
   # Before any fit, so that a long run does not stop late:
   if (fitCensoringModelsArgs$hazardModelType == "logistic" && fitCensoringModelsArgs$pooledLogisticEngine == "plr" && !.cyclopsHasPooledLogistic()) {
     stop(sprintf("pooledLogisticEngine = \"plr\" needs a Cyclops with pooled logistic regression (modelType = \"plr\"), which the loaded Cyclops %s does not have. Install one that has it, or use pooledLogisticEngine = \"lr\", which gives the same fit with more memory", utils::packageVersion("Cyclops")))
+  }
+  if (useTimeVarying && .usesHazardModel(strategies, fitCensoringModelsArgs$initiateWithinModel) &&
+    fitCensoringModelsArgs$hazardModelType == "logistic" && fitCensoringModelsArgs$pooledLogisticEngine == "plr" &&
+    !identical(fitCensoringModelsArgs$pieceStorage, "copied") && !.cyclopsHasParentRows()) {
+    rlang::inform(paste0("The loaded Cyclops ", utils::packageVersion("Cyclops"), " has no parent rows (convertToCyclopsData(parentCovariates =)): the pooled logistic fits copy each person's baseline covariates to each piece, which takes more memory, so the fit budget may reduce their sample"),
+      .frequency = "once", .frequency_id = "CloneCensorWeight.noParentRows"
+    )
   }
   if (warnDay0CovariateWindows) {
     .warnDay0CovariateWindows(strategies, cloneCensorWeightData, fitCensoringModelsArgs)
@@ -277,11 +324,29 @@ fitCensoringModels <- function(clones,
     persons[["frequency"]][is.na(persons[["frequency"]])] <- 0
     persons <- persons[persons[["frequency"]] > 0, , drop = FALSE]
   }
+  timeVaryingRef <- NULL
+  if (useTimeVarying) {
+    timeVaryingRef <- .timeVaryingCovariateRef(cloneCensorWeightData, fitCensoringModelsArgs)
+  }
   if (warnNaturalGrace && fitCensoringModelsArgs$graceRegime == "naturalGrace") {
-    .warnNoNaturalGraceStarts(strategies, persons, sameDayOrdering)
+    tvValues <- NULL
+    if (useTimeVarying) {
+      binaryRef <- timeVaryingRef[timeVaryingRef$isBinary == "Y", , drop = FALSE]
+      tvValues <- function(rowIds, day) .timeVaryingValuesOnDay(cloneCensorWeightData, binaryRef, rowIds, day)
+    }
+    .warnNoNaturalGraceStarts(strategies, persons, sameDayOrdering, tvValues)
   }
   maxRiskEnd <- if (nrow(persons) == 0) 0L else max(persons$riskEnd)
+  if (useTimeVarying && warnDay0CovariateWindows) {
+    .warnTimeVaryingCovariates(strategies, cloneCensorWeightData, fitCensoringModelsArgs, timeVaryingRef, maxRiskEnd)
+  }
   argsList <- fitCensoringModelsArgs$toList()
+  # NULL pieceStorage with the switch on (args built by hand) is the default, as in .useParentRows(), so the
+  # fit keys and the models' settings say "parentRows" (settings without it, saved before it existed, are
+  # "copied"):
+  if (useTimeVarying && is.null(argsList$pieceStorage)) {
+    argsList$pieceStorage <- "parentRows"
+  }
   if (is.null(subsampleSeed)) {
     subsampleSeed <- .defaultSubsampleSeed(fitCensoringModelsArgs)
   }
@@ -300,9 +365,11 @@ fitCensoringModels <- function(clones,
   # recorded with the requested setting (.relabelInteractions()). Not in the reweight bootstrap's refits,
   # whose keys also name their cache of the full data.
   interaction <- fitCensoringModelsArgs$covariateTimeInteraction
-  getFit <- function(component, kind, treatment, horizon, fixedVariance, description, shareMessage, firstDay = 0L) {
-    key <- .censoringFitKey(component, treatment, horizon, fixedVariance, argsList)
-    noneKey <- if (kind == "hazard" && is.null(refit)) .noInteractionsFitKey(component, treatment, horizon, fixedVariance, argsList) else NULL
+  # `usesTimeVarying`: whether the model uses the time-varying covariates (.usesTimeVaryingCovariates());
+  # the keys of those that do not leave out their settings, so that they are shared with fits without them.
+  getFit <- function(component, kind, treatment, horizon, fixedVariance, description, shareMessage, firstDay = 0L, usesTimeVarying = FALSE) {
+    key <- .censoringFitKey(component, treatment, horizon, fixedVariance, argsList, usesTimeVarying)
+    noneKey <- if (kind == "hazard" && is.null(refit)) .noInteractionsFitKey(component, treatment, horizon, fixedVariance, argsList, usesTimeVarying) else NULL
     if (key %in% used) {
       message(shareMessage)
     } else if (key %in% names(fits)) {
@@ -333,7 +400,7 @@ fitCensoringModels <- function(clones,
         }
         fits[[key]] <<- .relabelInteractions(fits[[noneKey]], interaction)
       } else {
-        fits[[key]] <<- fitModel(kind, treatment, horizon, fixedVariance, description, firstDay, key, built)
+        fits[[key]] <<- fitModel(kind, treatment, horizon, fixedVariance, description, firstDay, key, built, usesTimeVarying)
         if (!is.null(noneKey) && !noneKey %in% names(fits) && .hasNoInteractionColumns(fits[[key]])) {
           fits[[noneKey]] <<- fits[[key]]
         }
@@ -358,7 +425,7 @@ fitCensoringModels <- function(clones,
     return(list(riskSet = riskSet, fitSet = fitSet, messages = messages, grid = .logisticHazardGrid(fitSet, horizon, fitCensoringModelsArgs)))
   }
   # `built`: NULL, or the hazard model's risk set, sample and grid from buildHazardSample().
-  fitModel <- function(kind, treatment, horizon, fixedVariance, description, firstDay, key, built = NULL) {
+  fitModel <- function(kind, treatment, horizon, fixedVariance, description, firstDay, key, built = NULL, usesTimeVarying = FALSE) {
     treatmentDay <- if (treatment == "treatment") persons$treatmentDay else persons$comparatorTreatmentDay
     prior <- .getCensoringPrior(fitCensoringModelsArgs$prior, fixedVariance)
     message("Fitting ", description)
@@ -368,17 +435,34 @@ fitCensoringModels <- function(clones,
       {
         if (kind == "binary") {
           riskSet <- .getBinaryRiskSet(persons, treatmentDay, horizon, sameDayOrdering, firstDay)
+          # The natural-grace binary model at G uses the time-varying covariates on day G:
+          binaryTimeVarying <- NULL
+          if (usesTimeVarying) {
+            binaryTimeVarying <- list(values = .timeVaryingValuesOnDay(cloneCensorWeightData, timeVaryingRef, riskSet$rowId, horizon), ref = timeVaryingRef)
+          }
           if (is.null(refit)) {
-            .fitBinaryCensoringModel(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior)
+            .fitBinaryCensoringModel(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior, timeVarying = binaryTimeVarying)
           } else {
-            .fitWeightedBinaryCensoringModel(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior, subsampleSeed)
+            .fitWeightedBinaryCensoringModel(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior, subsampleSeed, timeVarying = binaryTimeVarying)
           }
         } else {
           riskSet <- if (is.null(built)) .getHazardRiskSet(persons, treatmentDay, horizon, sameDayOrdering) else built$riskSet
+          hazardTimeVarying <- if (usesTimeVarying) list(ref = timeVaryingRef, seed = subsampleSeed) else NULL
+          if (usesTimeVarying && !is.null(refit)) {
+            # The interval-mapped time-varying covariates of the full risk set, cached for this process's
+            # replicates, which take their persons' rows from them (.getRiskSetTimeVaryingCovariates()):
+            hazardTimeVarying$mapped <- .refitEntry(refit, paste(key, "timeVarying"), function() {
+              allTreatmentDay <- if (treatment == "treatment") allPersons$treatmentDay else allPersons$comparatorTreatmentDay
+              fullRiskSet <- .getHazardRiskSet(allPersons, allTreatmentDay, horizon, sameDayOrdering)
+              intervalLength <- fitCensoringModelsArgs$timeBasis$intervalLength
+              persons <- tibble(rowId = fullRiskSet$rowId, lastInterval = as.integer(fullRiskSet$lastDay %/% intervalLength))
+              return(.mapTimeVaryingCovariatesToTibble(persons, cloneCensorWeightData, timeVaryingRef, intervalLength))
+            })
+          }
           fitHazard <- if (fitCensoringModelsArgs$hazardModelType == "cox") {
             function(riskSet, fitSet, modelRefit) .fitCoxCensoringModel(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior, fitSet, modelRefit)
           } else {
-            function(riskSet, fitSet, modelRefit) .fitLogisticCensoringModel(riskSet, horizon, cloneCensorWeightData, fitCensoringModelsArgs, prior, description, fitSet, modelRefit, grid = built$grid)
+            function(riskSet, fitSet, modelRefit) .fitLogisticCensoringModel(riskSet, horizon, cloneCensorWeightData, fitCensoringModelsArgs, prior, description, fitSet, modelRefit, grid = built$grid, timeVarying = hazardTimeVarying)
           }
           if (is.null(refit)) {
             if (is.null(built)) {
@@ -438,7 +522,8 @@ fitCensoringModels <- function(clones,
         fixedVariance = fixedPriorVariances[[as.character(strategyId)]],
         description = description,
         shareMessage = sprintf("Strategy %d shares the censoring model of an earlier strategy", strategyId),
-        firstDay = firstDay
+        firstDay = firstDay,
+        usesTimeVarying = .usesTimeVaryingCovariates(fitCensoringModelsArgs, kind, strategy$type, fitCensoringModelsArgs$graceRegime)
       )
     )
     if (strategy$type == "initiateWithin") {
@@ -459,7 +544,8 @@ fitCensoringModels <- function(clones,
             "%s initiation hazard model through day %d for the days before the grace period of strategy %d (%s)",
             fitCensoringModelsArgs$hazardModelType, earlyHorizon, strategyId, strategy$label
           ),
-          shareMessage = sprintf("Strategy %d shares the initiation hazard model through day %d of an earlier strategy for the days before its grace period", strategyId, earlyHorizon)
+          shareMessage = sprintf("Strategy %d shares the initiation hazard model through day %d of an earlier strategy for the days before its grace period", strategyId, earlyHorizon),
+          usesTimeVarying = useTimeVarying
         )
       }
     }
@@ -509,11 +595,16 @@ fitCensoringModels <- function(clones,
 # are not part of it, the binary model at G does not depend on the hazard model's settings, and the Cox
 # hazard model not on those of the pooled logistic one (timeBasis, covariateTimeInteraction and
 # pooledLogisticEngine). Every model depends on maxCohortSizeForFitting (and the seed of control, which
-# draws the hazard models' samples).
-.censoringFitKey <- function(component, treatment, horizon, fixedVariance, argsList) {
+# draws the hazard models' samples). A model that does not use the time-varying covariates
+# (`usesTimeVarying` FALSE, .usesTimeVaryingCovariates()) does not depend on their settings, so that it is
+# shared between analyses with and without them; settings without them have none.
+.censoringFitKey <- function(component, treatment, horizon, fixedVariance, argsList, usesTimeVarying = TRUE) {
   argsList$postGraceModel <- NULL
   argsList$initiateWithinModel <- NULL
   argsList$graceRegime <- NULL
+  if (!usesTimeVarying) {
+    argsList[intersect(names(argsList), .timeVaryingFitFields)] <- NULL
+  }
   # The number of threads (set by runCcwAnalyses() from its multi-threading settings) does not change
   # the fit:
   argsList$control$threads <- NULL
@@ -527,6 +618,11 @@ fitCensoringModels <- function(clones,
     argsList$timeBasis <- NULL
     argsList$covariateTimeInteraction <- NULL
     argsList$pooledLogisticEngine <- NULL
+  }
+  # pieceStorage matters only to the "plr" hazard model; "copied", the storage of settings saved before
+  # the setting existed, is left out, so that their keys match:
+  if (!identical(argsList$pooledLogisticEngine, "plr") || identical(argsList$pieceStorage, "copied")) {
+    argsList$pieceStorage <- NULL
   }
   # "lr", the engine of settings saved before the setting existed, is left out, so that their keys match:
   if (identical(argsList$pooledLogisticEngine, "lr")) {
@@ -545,13 +641,13 @@ fitCensoringModels <- function(clones,
 # covariateTimeInteraction is also kept when its interaction columns are all left out: that of the
 # model without interactions (covariateTimeInteraction = "none"). NULL for other models, and for
 # settings saved without covariateTimeInteraction.
-.noInteractionsFitKey <- function(component, treatment, horizon, fixedVariance, argsList) {
+.noInteractionsFitKey <- function(component, treatment, horizon, fixedVariance, argsList, usesTimeVarying = TRUE) {
   if (startsWith(component, "binary") || !identical(argsList$hazardModelType, "logistic") ||
     is.null(argsList$covariateTimeInteraction) || argsList$covariateTimeInteraction == "none") {
     return(NULL)
   }
   argsList$covariateTimeInteraction <- "none"
-  return(.censoringFitKey(component, treatment, horizon, fixedVariance, argsList))
+  return(.censoringFitKey(component, treatment, horizon, fixedVariance, argsList, usesTimeVarying))
 }
 
 # Does a fitted pooled logistic hazard model have an interaction basis without columns? (FALSE for
@@ -600,9 +696,9 @@ fitCensoringModels <- function(clones,
 .censoringFitsFromModels <- function(censoringModels, noneAliases = TRUE) {
   argsList <- attr(censoringModels, "metaData")$fitCensoringModelsArgs
   fits <- list()
-  add <- function(component, treatment, fit) {
-    fits[[.censoringFitKey(component, treatment, fit$horizon, NULL, argsList)]] <<- fit
-    noneKey <- .noInteractionsFitKey(component, treatment, fit$horizon, NULL, argsList)
+  add <- function(component, treatment, fit, usesTimeVarying) {
+    fits[[.censoringFitKey(component, treatment, fit$horizon, NULL, argsList, usesTimeVarying)]] <<- fit
+    noneKey <- .noInteractionsFitKey(component, treatment, fit$horizon, NULL, argsList, usesTimeVarying)
     if (noneAliases && !is.null(noneKey) && !noneKey %in% names(fits) && .hasNoInteractionColumns(fit)) {
       fits[[noneKey]] <<- fit
     }
@@ -610,12 +706,12 @@ fitCensoringModels <- function(clones,
   for (model in censoringModels) {
     fit <- model[setdiff(names(model), c("strategyId", "type", "treatment", "postGrace", "graceStart", "graceRegime", "early"))]
     firstDay <- if (is.null(model$firstDay)) 0L else model$firstDay
-    add(.censoringFitComponent(model$kind, model$type, firstDay), model$treatment, fit)
+    add(.censoringFitComponent(model$kind, model$type, firstDay), model$treatment, fit, .usesTimeVaryingCovariates(argsList, model$kind, model$type, model$graceRegime))
     if (!is.null(model$postGrace)) {
-      add("binary", model$treatment, model$postGrace)
+      add("binary", model$treatment, model$postGrace, FALSE)
     }
     if (!is.null(model$early)) {
-      add("hazard", model$treatment, model$early)
+      add("hazard", model$treatment, model$early, .usesTimeVaryingCovariates(argsList, "hazard", model$type, model$graceRegime))
     }
   }
   return(fits)
@@ -912,8 +1008,11 @@ fitCensoringModels <- function(clones,
 # untreated and under follow-up but none of them starts on day G. Only the clones that start on day G
 # represent these persons after G, so the regime is not identified: they are all censored at G, the fit
 # of the day-G model succeeds without events, no weight is infinite, and the risks after G stand for the
-# persons who started before G only.
-.warnNoNaturalGraceStarts <- function(strategies, persons, sameDayOrdering) {
+# persons who started before G only. With time-varying covariates (`tvValues`: NULL, or a function of
+# rowIds and a day that gives the values of the binary time-varying covariates on that day: rowId,
+# covariateId, covariateValue), it also warns per level (0 or 1) of each of them in which persons reach
+# day G untreated but none starts on day G: no clone represents them after G either.
+.warnNoNaturalGraceStarts <- function(strategies, persons, sameDayOrdering, tvValues = NULL) {
   for (strategyId in seq_along(strategies)) {
     strategy <- strategies[[strategyId]]
     if (strategy$type != "initiateWithin") {
@@ -927,6 +1026,25 @@ fitCensoringModels <- function(clones,
         "With graceRegime = \"naturalGrace\", none of the %d persons who reach day %d (graceEnd) of strategy %d (%s) untreated and under follow-up starts on day %d, so no clone represents them after day %d: the regime is not identified, and the risks after day %d stand for the persons who started before day %d only. See computePositivity(), or use graceRegime = \"binaryAtG\"",
         nrow(riskSet), graceEnd, strategyId, strategy$label, graceEnd, graceEnd, graceEnd, graceEnd
       ), call. = FALSE)
+    } else if (!is.null(tvValues) && nrow(riskSet) > 0) {
+      values <- tvValues(riskSet$rowId, graceEnd)
+      ids <- sort(unique(values$covariateId))
+      covariate <- factor(values$covariateId, levels = ids)
+      withValue <- as.vector(table(covariate))
+      startersWithValue <- as.vector(tapply(riskSet$y[match(values$rowId, riskSet$rowId)], covariate, sum, default = 0))
+      # Per covariate, the persons and starters with it 1 and with it 0:
+      counts <- tibble(
+        covariateId = rep(ids, each = 2),
+        level = rep(c(1L, 0L), length(ids)),
+        persons = as.vector(rbind(withValue, nrow(riskSet) - withValue)),
+        starters = as.vector(rbind(startersWithValue, sum(riskSet$y) - startersWithValue))
+      )
+      for (i in which(counts$persons > 0 & counts$starters == 0)) {
+        warning(sprintf(
+          "With graceRegime = \"naturalGrace\", none of the %d persons who reach day %d (graceEnd) of strategy %d (%s) untreated with time-varying covariate %.0f = %d on day %d starts on that day, so no clone represents them after day %d: their probability of starting on day %d is 0. See computePositivity()",
+          as.integer(counts$persons[i]), graceEnd, strategyId, strategy$label, counts$covariateId[i], counts$level[i], graceEnd, graceEnd, graceEnd
+        ), call. = FALSE)
+      }
     }
   }
   invisible(NULL)
@@ -1213,8 +1331,26 @@ fitCensoringModels <- function(clones,
 # Binary model at G --------------------------------------------------------------------------------
 
 # `rowIdMap` (columns newRowId and rowId, see .createCmDataView()): the risk set's rowIds are new row
-# IDs of copies of the source rows (.fitWeightedBinaryCensoringModel()).
-.fitBinaryCensoringModel <- function(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior, rowIdMap = NULL) {
+# IDs of copies of the source rows (.fitWeightedBinaryCensoringModel()). `timeVarying` (the
+# natural-grace binary model at G with time-varying covariates; NULL otherwise): a list with the
+# `values` of the time-varying covariates on day G of the source rows (rowId, covariateId,
+# covariateValue) and their `ref` (.timeVaryingCovariateRef()). They join the baseline covariates (or,
+# with useCovariates = FALSE, are the covariates), and the persons of a level of an unpenalized one in
+# which nobody (or everybody) starts leave the fit with a probability of 0 (or 1)
+# (.timeVaryingBinarySeparation()).
+.fitBinaryCensoringModel <- function(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior, rowIdMap = NULL, timeVarying = NULL) {
+  if (!is.null(timeVarying)) {
+    values <- timeVarying$values
+    if (!is.null(rowIdMap)) {
+      values <- dplyr::inner_join(rowIdMap[, c("newRowId", "rowId")], values, by = "rowId", relationship = "many-to-many")
+      values <- tibble(rowId = values$newRowId, covariateId = values$covariateId, covariateValue = values$covariateValue)
+    }
+    values <- values[values$rowId %in% riskSet$rowId, , drop = FALSE]
+    separation <- .timeVaryingBinarySeparation(riskSet, values, timeVarying$ref)
+    fullRiskSet <- riskSet
+    riskSet <- riskSet[!riskSet$rowId %in% separation$fixed$rowId, , drop = FALSE]
+    values <- values[values$rowId %in% riskSet$rowId, , drop = FALSE]
+  }
   marginal <- if (nrow(riskSet) == 0) NA_real_ else mean(riskSet$y)
   coefficients <- c("(Intercept)" = stats::qlogis(marginal))
   priorVariance <- NA_real_
@@ -1223,14 +1359,22 @@ fitCensoringModels <- function(clones,
   propensityScore <- rep(marginal, nrow(riskSet))
   sample <- .sampleDiagnostics(riskSet, riskSet)
   hasCovariates <- FALSE
-  if (fitCensoringModelsArgs$useCovariates && length(unique(riskSet$y)) == 2) {
+  if ((fitCensoringModelsArgs$useCovariates || !is.null(timeVarying)) && length(unique(riskSet$y)) == 2) {
     view <- .createCmDataView(
       cloneCensorWeightData,
       cohorts = tibble(rowId = riskSet$rowId, personSeqId = riskSet$personSeqId, treatment = riskSet$y),
-      rowIdMap = rowIdMap
+      rowIdMap = rowIdMap,
+      extraCovariates = if (!is.null(timeVarying)) values,
+      sourceCovariates = fitCensoringModelsArgs$useCovariates
     )
     on.exit(close(view))
     hasCovariates <- (view$covariates |> count() |> pull()) > 0
+  }
+  if (hasCovariates && !is.null(timeVarying)) {
+    # createPs() passes the prior to Cyclops as it is, so only the custom time-varying covariates that its
+    # tidying keeps, on the persons it fits on, are excluded from the penalty:
+    fitRowIds <- .createPsFitRowIds(riskSet, fitCensoringModelsArgs$maxCohortSizeForFitting)
+    prior <- .restrictPrior(prior, prior$exclude, unpenalizedIds = .keptCustomTimeVaryingIds(values[values$rowId %in% fitRowIds, , drop = FALSE], timeVarying$ref, length(fitRowIds)))
   }
   if (hasCovariates) {
     createPsArgs <- CohortMethod::createCreatePsArgs(
@@ -1277,7 +1421,7 @@ fitCensoringModels <- function(clones,
       tibble(treatment = riskSet$y, propensityScore = propensityScore)
     ))
   }
-  return(list(
+  model <- list(
     modelType = "binary",
     coefficients = coefficients,
     priorVariance = priorVariance,
@@ -1294,7 +1438,11 @@ fitCensoringModels <- function(clones,
       ),
       sample
     )
-  ))
+  )
+  if (!is.null(timeVarying)) {
+    model <- .addTimeVaryingBinaryPersons(model, fullRiskSet, separation, timeVarying$ref)
+  }
+  return(model)
 }
 
 # The binary model of the reweight bootstrap, for a risk set with frequency weights. CohortMethod::createPs()
@@ -1304,13 +1452,13 @@ fitCensoringModels <- function(clones,
 # (`inFit`) when any of its copies is, as in the hazard models (.sampleWeightedRiskSet()). createPs() samples
 # (maxCohortSizeForFitting) with R's random number generator, which `seed` seeds, so that a replicate does
 # not depend on the replicates before it.
-.fitWeightedBinaryCensoringModel <- function(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior, seed) {
+.fitWeightedBinaryCensoringModel <- function(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior, seed, timeVarying = NULL) {
   withSeed <- function(code) {
     withr::with_seed(seed, code, .rng_kind = "Mersenne-Twister", .rng_normal_kind = "Inversion", .rng_sample_kind = "Rejection")
   }
   if (all(riskSet[["frequency"]] == 1)) {
     riskSet[["frequency"]] <- NULL
-    return(withSeed(.fitBinaryCensoringModel(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior)))
+    return(withSeed(.fitBinaryCensoringModel(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, prior, timeVarying = timeVarying)))
   }
   copies <- .copyRows(riskSet)
   rows <- copies$rows
@@ -1321,7 +1469,8 @@ fitCensoringModels <- function(clones,
     y = copies$sorted$y[rows]
   )
   rowIdMap <- tibble(newRowId = copied$rowId, rowId = copies$sorted$rowId[rows])
-  model <- withSeed(.fitBinaryCensoringModel(copied, cloneCensorWeightData, fitCensoringModelsArgs, prior, rowIdMap = rowIdMap))
+  # The time-varying covariates on day G of the copies are those of their source rows (rowIdMap):
+  model <- withSeed(.fitBinaryCensoringModel(copied, cloneCensorWeightData, fitCensoringModelsArgs, prior, rowIdMap = rowIdMap, timeVarying = timeVarying))
   first <- match(riskSet$rowId, rowIdMap$rowId)
   person <- factor(match(rowIdMap$rowId, riskSet$rowId), levels = seq_len(nrow(riskSet)))
   inFit <- as.vector(tapply(model$predictions$inFit, person, any))
@@ -1510,6 +1659,21 @@ fitCensoringModels <- function(clones,
   return("convertToLongOutcome" %in% getNamespaceExports("Cyclops"))
 }
 
+# TRUE when the loaded Cyclops stores covariates once per parent of its plr subjects
+# (convertToCyclopsData(parentCovariates =)). Cyclops 4.0.2 builds differ, so the version cannot tell.
+.cyclopsHasParentRows <- function() {
+  return("parentCovariates" %in% names(formals(Cyclops::convertToCyclopsData)))
+}
+
+# Does a pooled logistic fit with time-varying covariates store the baseline covariates once per person?
+# (The budget and the fit both ask, so that they agree.)
+.useParentRows <- function(fitCensoringModelsArgs) {
+  return(isTRUE(fitCensoringModelsArgs$useTimeVaryingCovariates) &&
+    identical(fitCensoringModelsArgs$pooledLogisticEngine, "plr") &&
+    !identical(fitCensoringModelsArgs$pieceStorage, "copied") &&
+    .cyclopsHasParentRows())
+}
+
 # The outcomes of the pooled logistic regression with Cyclops's modelType = "plr" (interval k is plr
 # interval k + 1): a person's rows are the intervals of `fitIntervals` up to their last interval. When
 # the fit intervals are consecutive, a person is one row (implicit rows: entry, exit, y); otherwise a
@@ -1555,11 +1719,15 @@ fitCensoringModels <- function(clones,
 # message. The reweight bootstrap: with `buildOnly`, returns the Cyclops data (`cyclopsData`) and the IDs
 # of those extra columns (`extraIds`) instead; given them, fits that data, with the coefficients of
 # `fixedIds` also fixed at 0 (and left out of the coefficients), and `refit` (.fitCyclops(), with
-# `start`, a function of the covariate IDs that gives the starting coefficients).
+# `start`, a function of the covariate IDs that gives the starting coefficients). `covariateReach`: NULL,
+# or the largest lastInterval of the persons with each covariate (.covariateReach()), for rows that are
+# pieces of persons (.createPooledPieces()). `parentCovariates`: NULL, or the persons' baseline covariates
+# (an Andromeda table, rowId = the person), stored once per person (Cyclops parent rows, the outcomes'
+# parentId) while `covariates` holds those of the pieces.
 .fitPooledRows <- function(pooled, covariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, prior, fitCensoringModelsArgs,
-                           cyclopsData = NULL, extraIds = NULL, buildOnly = FALSE, fixedIds = NULL, refit = NULL) {
+                           cyclopsData = NULL, extraIds = NULL, buildOnly = FALSE, fixedIds = NULL, refit = NULL, covariateReach = NULL, parentCovariates = NULL) {
   if (is.null(cyclopsData)) {
-    built <- .pooledRowsData(pooled, covariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals)
+    built <- .pooledRowsData(pooled, covariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, covariateReach, parentCovariates)
     cyclopsData <- built$cyclopsData
     extraIds <- built$extraIds
   }
@@ -1583,7 +1751,7 @@ fitCensoringModels <- function(clones,
 }
 
 # The Cyclops data of .fitPooledRows() and the IDs of its extra (fixed) basis columns.
-.pooledRowsData <- function(pooled, covariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals) {
+.pooledRowsData <- function(pooled, covariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, covariateReach = NULL, parentCovariates = NULL) {
   outcomes <- pooled$outcomes
   if (is.null(covariates)) {
     covariates <- tibble(rowId = numeric(0), covariateId = numeric(0), covariateValue = numeric(0))
@@ -1603,7 +1771,11 @@ fitCensoringModels <- function(clones,
   firstRow <- vapply(seq_len(ncol(interactionBasis)), function(column) {
     min(c(Inf, rowIntervals[interactionBasis[rowIntervals + 1L, column] != 0]))
   }, numeric(1))
-  lastInterval <- tapply(pooled$persons$lastInterval[match(covariates$rowId, pooled$persons$rowId)], covariates$covariateId, max)
+  lastInterval <- if (is.null(covariateReach)) {
+    tapply(pooled$persons$lastInterval[match(covariates$rowId, pooled$persons$rowId)], covariates$covariateId, max)
+  } else {
+    covariateReach
+  }
   covariateLast <- lastInterval[as.character(interactionRef$covariateId)]
   keep <- !is.na(covariateLast) & firstRow[interactionRef$columnIndex] <= covariateLast
   timeEffectMap <- tibble(
@@ -1611,22 +1783,39 @@ fitCensoringModels <- function(clones,
     timeCovariateId = columnIds[interactionRef$columnIndex],
     interactionId = interactionRef$interactionId
   )[keep, ]
-  cyclopsData <- Cyclops::convertToCyclopsData(
-    outcomes,
-    covariates,
-    modelType = "plr",
-    timeBasis = if (nrow(timeBasis) > 0) timeBasis,
-    timeEffectMap = if (nrow(timeEffectMap) > 0) timeEffectMap,
-    quiet = TRUE
-  )
+  # (Two calls, so that a Cyclops without parent rows never sees the argument. The persons of
+  # `parentCovariates` without rows leave quietly.)
+  if (is.null(parentCovariates)) {
+    cyclopsData <- Cyclops::convertToCyclopsData(
+      outcomes,
+      covariates,
+      modelType = "plr",
+      timeBasis = if (nrow(timeBasis) > 0) timeBasis,
+      timeEffectMap = if (nrow(timeEffectMap) > 0) timeEffectMap,
+      quiet = TRUE
+    )
+  } else {
+    cyclopsData <- Cyclops::convertToCyclopsData(
+      outcomes,
+      covariates,
+      modelType = "plr",
+      timeBasis = if (nrow(timeBasis) > 0) timeBasis,
+      timeEffectMap = if (nrow(timeEffectMap) > 0) timeEffectMap,
+      quiet = TRUE,
+      parentCovariates = collect(parentCovariates) |>
+        dplyr::rename(parentId = "rowId")
+    )
+  }
   return(list(cyclopsData = cyclopsData, extraIds = columnIds[extra]))
 }
 
 # The intervals, time basis and interaction basis of the pooled logistic hazard model fit on `fitSet`
 # (the risk set, or a sample of its persons) through `horizon`, from the days at risk only (no
 # covariates): .fitLogisticCensoringModel() builds its model on them, and .fitCensoringModelsWithFits()
-# finds from them, before any fit, when the model has no interaction columns.
-.logisticHazardGrid <- function(fitSet, horizon, fitCensoringModelsArgs) {
+# finds from them, before any fit, when the model has no interaction columns. `removed` (time-varying
+# covariates with a structural zero, .structuralAtRisk()): NULL, or the person-intervals (`atRisk`) and
+# `initiations` per interval that leave the model with covariates.
+.logisticHazardGrid <- function(fitSet, horizon, fitCensoringModelsArgs, removed = NULL) {
   intervalLength <- fitCensoringModelsArgs$timeBasis$intervalLength
   nIntervals <- horizon %/% intervalLength + 1L
   k <- seq_len(nIntervals) - 1L
@@ -1643,6 +1832,10 @@ fitCensoringModels <- function(clones,
   if (fitCensoringModelsArgs$timeBasis$type == "indicator" && sum(fitSet$y) > 0) {
     initiations <- .tabulateFrequency(lastInterval[fitSet$y == 1] + 1L, fitSet[["frequency"]][fitSet$y == 1], nIntervals)
     atRisk <- rev(cumsum(rev(.tabulateFrequency(lastInterval + 1L, fitSet[["frequency"]], nIntervals))))
+    if (!is.null(removed)) {
+      initiations <- initiations - removed$initiations
+      atRisk <- atRisk - removed$atRisk
+    }
     fullIntervals <- k[initiations > 0 & initiations == atRisk]
     fitIntervals <- k[initiations > 0 & initiations < atRisk]
   }
@@ -1668,7 +1861,16 @@ fitCensoringModels <- function(clones,
 # when its drawn persons have the full data's tidying and the same intervals in the fit and interaction
 # columns; the covariates, interactions and time-basis columns without rows of positive weight are then
 # fixed at 0. `grid`: NULL, or .logisticHazardGrid() of `fitSet`, when the caller has built it.
-.fitLogisticCensoringModel <- function(riskSet, horizon, cloneCensorWeightData, fitCensoringModelsArgs, prior, description = "initiation hazard model", fitSet = riskSet, refit = NULL, grid = NULL) {
+# `timeVarying` (a model that uses the time-varying covariates; NULL otherwise): a list with their `ref`
+# (.timeVaryingCovariateRef()), the `seed` of the fit budget's sample, and `mapped` (NULL, or the reweight
+# bootstrap's cache, .getRiskSetTimeVaryingCovariates()). The model with covariates then also has the
+# time-varying covariates' values L(k) on the first day of each interval (main effects): "lr" adds them to
+# its rows, and "plr" splits each person into pieces on which they are constant (.createPooledPieces()).
+# The numerator model keeps the rows without them (one per person for "plr"). The fit budget
+# (.applyTimeVaryingFitBudget()) can reduce the sample, and the checks of .checkTimeVaryingSeparation() can
+# take the person-intervals of a structural zero out of the model with covariates (with the indicator
+# basis, its intervals are then those of the remaining rows, and the numerator keeps those of all rows).
+.fitLogisticCensoringModel <- function(riskSet, horizon, cloneCensorWeightData, fitCensoringModelsArgs, prior, description = "initiation hazard model", fitSet = riskSet, refit = NULL, grid = NULL, timeVarying = NULL) {
   if (is.null(grid)) {
     grid <- .logisticHazardGrid(fitSet, horizon, fitCensoringModelsArgs)
   }
@@ -1683,6 +1885,72 @@ fitCensoringModels <- function(clones,
   riskSet$lastInterval <- riskSet$lastDay %/% intervalLength
   fitSet$lastInterval <- fitSet$lastDay %/% intervalLength
   buildOnly <- isTRUE(refit$buildOnly)
+
+  covariateData <- .getRiskSetCovariateData(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, tidy = !buildOnly)
+  if (is.null(covariateData)) {
+    covariateData <- Andromeda::andromeda(covariates = tibble(rowId = integer(0), covariateId = numeric(0), covariateValue = numeric(0)))
+  }
+  on.exit(close(covariateData))
+  tidySignature <- attr(covariateData, "tidySignature")
+  # Time-varying covariates: their values on the risk set (table tvValues), the fit budget, and the checks.
+  numeratorGrid <- grid
+  timeVaryingIds <- numeric(0)
+  structuralIds <- numeric(0)
+  removed <- NULL
+  if (!is.null(timeVarying)) {
+    timeVaryingData <- .getRiskSetTimeVaryingCovariates(covariateData, riskSet, cloneCensorWeightData, timeVarying$ref, intervalLength, timeVarying$mapped, tidy = !buildOnly)
+    if (!is.null(riskSet[["frequency"]])) {
+      tidySignature <- list(
+        present = c(tidySignature$present, timeVaryingData$signature$present),
+        maxValue = c(tidySignature$maxValue, timeVaryingData$signature$maxValue),
+        deleted = c(tidySignature$deleted, timeVaryingData$signature$deleted)
+      )
+    }
+    if (buildOnly) {
+      # The reweight bootstrap's full data is not kept when its fit would exceed the budget: every
+      # replicate fits its own sample.
+      budget <- .timeVaryingFitBudget(covariateData, fitSet, grid, fitCensoringModelsArgs)
+      if (budget$valuesOn > budget$budget) {
+        return(list())
+      }
+      fitSample <- c(before = .count(fitSet), after = .count(fitSet))
+    } else {
+      applied <- .applyTimeVaryingFitBudget(covariateData, fitSet, grid, fitCensoringModelsArgs, timeVarying$seed, description)
+      budget <- applied$budget
+      fitSample <- c(before = applied$before, after = applied$after)
+      if (applied$after < applied$before) {
+        fitSet <- applied$fitSet
+        grid <- .logisticHazardGrid(fitSet, horizon, fitCensoringModelsArgs)
+        numeratorGrid <- grid
+        # The values of the fit on the sample, for the diagnostics (with the pieces of the sample):
+        if ("pieces" %in% names(covariateData)) {
+          covariateData$pieces <- NULL
+        }
+        budget <- .timeVaryingFitBudget(covariateData, fitSet, grid, fitCensoringModelsArgs)
+      }
+    }
+    checks <- .checkTimeVaryingFit(covariateData, riskSet, fitSet, grid, horizon, timeVarying$ref, fitCensoringModelsArgs, description, canRefit = !buildOnly)
+    if (!is.null(checks$refit)) {
+      # A separation of the sample that the whole risk set does not show: the fit is on the whole risk set.
+      fitSet <- riskSet
+      grid <- checks$refit$grid
+      numeratorGrid <- grid
+      budget <- checks$refit$budget
+      fitSample <- c(before = .count(fitSet), after = .count(fitSet))
+      checks <- .checkTimeVaryingFit(covariateData, riskSet, fitSet, grid, horizon, timeVarying$ref, fitCensoringModelsArgs, description, canRefit = FALSE)
+    }
+    if (length(checks$droppedIds) > 0) {
+      covariateData$tvDropped <- tibble(covariateId = as.numeric(checks$droppedIds))
+      .andromedaExecute(covariateData, "DELETE FROM tvValues WHERE covariateId IN (SELECT covariateId FROM tvDropped);")
+      covariateData$tvDropped <- NULL
+    }
+    structuralIds <- checks$structuralIds
+    timeVaryingIds <- setdiff(timeVaryingData$covariateIds, c(checks$droppedIds, structuralIds))
+    # With the indicator basis, the intervals of the model with covariates are those of the rows that
+    # remain after the structural zeros leave:
+    grid <- checks$grid
+    removed <- checks$removed
+  }
   fitIntervals <- grid$fitIntervals
   fullIntervals <- grid$fullIntervals
   initiations <- grid$initiations
@@ -1691,11 +1959,6 @@ fitCensoringModels <- function(clones,
   basis <- grid$basis
   basisIds <- -seq_len(ncol(basis))
 
-  covariateData <- .getRiskSetCovariateData(riskSet, cloneCensorWeightData, fitCensoringModelsArgs, tidy = !buildOnly)
-  if (is.null(covariateData)) {
-    covariateData <- Andromeda::andromeda(covariates = tibble(rowId = integer(0), covariateId = numeric(0), covariateValue = numeric(0)))
-  }
-  on.exit(close(covariateData))
   # Sorted, so the interaction IDs (and the order of the model's columns) do not depend on the order in
   # which the database returns the covariates.
   covariateIds <- covariateData$covariates |>
@@ -1713,17 +1976,37 @@ fitCensoringModels <- function(clones,
   # The engine: "lr" expands the rows (person x interval) with their covariates in Andromeda; "plr" keeps
   # the covariates one row per person and gives Cyclops the intervals (.createPooledRows()).
   engine <- fitCensoringModelsArgs$pooledLogisticEngine
+  # With time-varying covariates, "plr" stores each person's baseline covariates once (Cyclops parent rows)
+  # or on each piece:
+  parentRows <- .useParentRows(fitCensoringModelsArgs)
   events <- sum(fitSet$y)
   # The reweight bootstrap: whether this replicate refits the full data's Cyclops data (`entry`).
   entry <- refit$entry
   signature <- list(engine = engine, nIntervals = nIntervals, fitIntervals = fitIntervals, fullIntervals = fullIntervals, interactionColumns = colnames(interactionBasis))
+  # The time-varying covariates without a penalty in the model with covariates (custom ones unless
+  # penalizeCustomTimeVaryingCovariates = TRUE), and the time-varying covariates the replicate's checks
+  # left out (a structural zero, or dropped), which its rows must share with the full data's:
+  unpenalizedTimeVaryingIds <- numeric(0)
+  if (!is.null(timeVarying)) {
+    signature$timeVarying <- list(structuralIds = structuralIds, droppedIds = checks$droppedIds, numeratorFitIntervals = numeratorGrid$fitIntervals)
+    unpenalizedTimeVaryingIds <- timeVarying$ref$covariateId[timeVarying$ref$custom & timeVarying$ref$unpenalized]
+  }
   scale <- NULL
   if (!is.null(refit) && !buildOnly && !is.null(entry$signature) && identical(entry$signature, signature) &&
     !isTRUE(prior$useCrossValidation) && all(fitSet$rowId %in% entry$persons)) {
-    scale <- if (is.null(entry$tidySignature)) numeric(0) else .covariateScale(entry$tidySignature, attr(covariateData, "tidySignature"))
+    scale <- if (is.null(entry$tidySignature)) numeric(0) else .covariateScale(entry$tidySignature, tidySignature)
   }
   reuse <- !is.null(scale)
   rowWeights <- NULL
+  # The frequency weights of the rows of the model with covariates, when they differ from those of the
+  # numerator model (the pieces of "plr", or the rows without a structural zero of "lr"), and their persons:
+  denominatorRowWeights <- NULL
+  denominatorRowPersons <- NULL
+  # With time-varying covariates: those in the rows of the model with covariates, the number of these rows,
+  # and the pieces per person of "plr":
+  presentTimeVaryingIds <- numeric(0)
+  denominatorRowCount <- NULL
+  piecesPerPerson <- c(mean = NA_real_, maximum = NA_real_)
   if (reuse) {
     presentBasisIds <- entry$presentBasisIds
     interactionRef <- entry$interactionRef
@@ -1739,6 +2022,10 @@ fitCensoringModels <- function(clones,
     nRows <- sum(fitSet[["frequency"]] * findInterval(fitSet$lastInterval, fitIntervals))
     # Covariates, interactions and time-basis columns without rows of positive weight:
     reach <- .covariateReach(covariateData, fitSet)
+    if (!is.null(timeVarying)) {
+      # The time-varying covariates with rows (they have no interactions):
+      reach <- c(reach, stats::setNames(rep(0L, length(checks$withRows)), as.character(checks$withRows)))
+    }
     maxLastInterval <- max(c(-1L, fitSet$lastInterval))
     firstRow <- function(columns) {
       vapply(seq_len(ncol(columns)), function(column) min(c(Inf, fitIntervals[columns[fitIntervals + 1L, column] != 0])), numeric(1))
@@ -1768,6 +2055,12 @@ fitCensoringModels <- function(clones,
     frequency <- fitSet[["frequency"]][match(entry$rowPersons, fitSet$rowId)]
     frequency[is.na(frequency)] <- 0
     rowWeights <- if (engine == "lr") frequency else tibble(rowId = entry$rowPersons, weights = frequency)
+    if (!is.null(entry$denominatorRowPersons)) {
+      # The rows of the model with covariates (pieces of "plr", rows of "lr") weigh as their persons:
+      frequency <- fitSet[["frequency"]][match(entry$denominatorRowPersons$personRowId, fitSet$rowId)]
+      frequency[is.na(frequency)] <- 0
+      denominatorRowWeights <- if (engine == "lr") frequency else tibble(rowId = entry$denominatorRowPersons$rowId, weights = frequency)
+    }
   }
   # The name of the coefficient of each Cyclops covariate ID in the model's coefficients (for warm starts):
   coefficientNames <- function(ids) {
@@ -1789,7 +2082,8 @@ fitCensoringModels <- function(clones,
       return(NULL)
     }
     startingCoefficients <- if (numerator) startingModel$numerator$coefficients else startingModel$coefficients
-    return(list(weights = rowWeights, start = function(ids) .startingCoefficients(refit, startingCoefficients, ids, coefficientNames(ids))))
+    weights <- if (numerator || is.null(denominatorRowWeights)) rowWeights else denominatorRowWeights
+    return(list(weights = weights, start = function(ids) .startingCoefficients(refit, startingCoefficients, ids, coefficientNames(ids))))
   }
   if (reuse) {
     # Fits the full data's Cyclops data with the replicate's frequency weights, prior variances scaled to
@@ -1799,7 +2093,7 @@ fitCensoringModels <- function(clones,
       fitRefit <- cyclopsRefit(numerator)
       ids <- as.numeric(Cyclops::getCovariateIds(cyclopsData))
       absent <- absentIds(ids)
-      prior <- .scaledPrior(prior, ids, idScale(ids), unpenalizedIds = c(0, presentBasisIds))
+      prior <- .scaledPrior(prior, ids, idScale(ids), unpenalizedIds = c(0, presentBasisIds, unpenalizedTimeVaryingIds))
       if (engine == "plr") {
         fit <- .fitPooledRows(NULL, NULL, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, prior, fitCensoringModelsArgs,
                               cyclopsData = cyclopsData, extraIds = entry$extraIds[[if (numerator) "numerator" else "denominator"]], fixedIds = absent, refit = fitRefit)
@@ -1863,29 +2157,100 @@ fitCensoringModels <- function(clones,
       FROM hazardRows
       INNER JOIN basis
         ON hazardRows.k = basis.k;")
-    .andromedaExecute(covariateData, "
-      CREATE TABLE hazardCovariates AS
-      SELECT hazardRows.rowId,
-        covariates.covariateId,
-        covariates.covariateValue
-      FROM hazardRows
-      INNER JOIN covariates
-        ON hazardRows.personRowId = covariates.rowId
-      UNION ALL
-      SELECT rowId, covariateId, covariateValue
-      FROM hazardBasis
-      UNION ALL
-      SELECT hazardRows.rowId,
-        interactionRef.interactionId AS covariateId,
-        covariates.covariateValue * interactionBasis.zValue AS covariateValue
-      FROM hazardRows
-      INNER JOIN interactionBasis
-        ON hazardRows.k = interactionBasis.k
-      INNER JOIN covariates
-        ON hazardRows.personRowId = covariates.rowId
-      INNER JOIN interactionRef
-        ON covariates.covariateId = interactionRef.covariateId
-          AND interactionBasis.columnIndex = interactionRef.columnIndex;")
+    if (is.null(timeVarying)) {
+      .andromedaExecute(covariateData, "
+        CREATE TABLE hazardCovariates AS
+        SELECT hazardRows.rowId,
+          covariates.covariateId,
+          covariates.covariateValue
+        FROM hazardRows
+        INNER JOIN covariates
+          ON hazardRows.personRowId = covariates.rowId
+        UNION ALL
+        SELECT rowId, covariateId, covariateValue
+        FROM hazardBasis
+        UNION ALL
+        SELECT hazardRows.rowId,
+          interactionRef.interactionId AS covariateId,
+          covariates.covariateValue * interactionBasis.zValue AS covariateValue
+        FROM hazardRows
+        INNER JOIN interactionBasis
+          ON hazardRows.k = interactionBasis.k
+        INNER JOIN covariates
+          ON hazardRows.personRowId = covariates.rowId
+        INNER JOIN interactionRef
+          ON covariates.covariateId = interactionRef.covariateId
+            AND interactionBasis.columnIndex = interactionRef.columnIndex;")
+    } else {
+      # The rows of the model with covariates (without those of a structural zero), with the values of the
+      # time-varying covariates on each row's interval:
+      denominatorRows <- "hazardRows"
+      if (length(structuralIds) > 0) {
+        denominatorRows <- "denominatorRows"
+        .andromedaExecute(covariateData, "
+          CREATE TABLE denominatorRows AS
+          SELECT hazardRows.*
+          FROM hazardRows
+          WHERE NOT EXISTS (
+            SELECT 1
+            FROM tvStructuralRuns
+            WHERE tvStructuralRuns.rowId = hazardRows.personRowId
+              AND hazardRows.k BETWEEN tvStructuralRuns.fromInterval AND tvStructuralRuns.toInterval
+          );")
+        .andromedaExecute(covariateData, "
+          CREATE TABLE denominatorOutcomes AS
+          SELECT rowId, y, subjectId
+          FROM denominatorRows;")
+      }
+      .andromedaExecute(covariateData, sprintf("
+        CREATE TABLE hazardTimeVarying AS
+        SELECT %1$s.rowId,
+          tvValues.covariateId,
+          tvValues.covariateValue
+        FROM %1$s
+        INNER JOIN tvValues
+          ON %1$s.personRowId = tvValues.rowId
+            AND %1$s.k BETWEEN tvValues.fromInterval AND tvValues.toInterval;", denominatorRows))
+      .andromedaExecute(covariateData, sprintf("
+        CREATE TABLE hazardCovariates AS
+        SELECT %1$s.rowId,
+          covariates.covariateId,
+          covariates.covariateValue
+        FROM %1$s
+        INNER JOIN covariates
+          ON %1$s.personRowId = covariates.rowId
+        UNION ALL
+        SELECT hazardBasis.rowId, hazardBasis.covariateId, hazardBasis.covariateValue
+        FROM hazardBasis
+        %2$s
+        UNION ALL
+        SELECT %1$s.rowId,
+          interactionRef.interactionId AS covariateId,
+          covariates.covariateValue * interactionBasis.zValue AS covariateValue
+        FROM %1$s
+        INNER JOIN interactionBasis
+          ON %1$s.k = interactionBasis.k
+        INNER JOIN covariates
+          ON %1$s.personRowId = covariates.rowId
+        INNER JOIN interactionRef
+          ON covariates.covariateId = interactionRef.covariateId
+            AND interactionBasis.columnIndex = interactionRef.columnIndex
+        UNION ALL
+        SELECT rowId, covariateId, covariateValue
+        FROM hazardTimeVarying;",
+        denominatorRows,
+        if (denominatorRows == "hazardRows") "" else "INNER JOIN denominatorRows ON hazardBasis.rowId = denominatorRows.rowId"
+      ))
+      presentTimeVaryingIds <- .andromedaSql(covariateData, "SELECT DISTINCT covariateId FROM hazardTimeVarying ORDER BY covariateId;")$covariateId
+      covariateData$hazardTimeVarying <- NULL
+      denominatorRowCount <- covariateData[[denominatorRows]] |>
+        count() |>
+        pull()
+      if (!is.null(refit) && denominatorRows != "hazardRows") {
+        denominatorRowPersons <- .andromedaSql(covariateData, "SELECT rowId, personRowId FROM denominatorRows ORDER BY rowId;")
+        denominatorRowWeights <- fitSet[["frequency"]][match(denominatorRowPersons$personRowId, fitSet$rowId)]
+      }
+    }
     nRows <- covariateData$hazardRows |>
       count() |>
       pull()
@@ -1913,6 +2278,9 @@ fitCensoringModels <- function(clones,
     }
     numeratorData <- function() lrData(covariateData$hazardBasis)
     denominatorData <- function() lrData(covariateData$hazardCovariates)
+    if (!is.null(timeVarying) && length(structuralIds) > 0) {
+      denominatorData <- function() Cyclops::convertToCyclopsData(covariateData$denominatorOutcomes, covariateData$hazardCovariates, modelType = "lr", quiet = TRUE)
+    }
     fitNumerator <- function() fitLr(numeratorData(), Cyclops::createPrior("none"), TRUE)
     fitDenominator <- function(prior) fitLr(denominatorData(), prior, FALSE)
     interceptOnly <- function() .fitInterceptOnly(covariateData)
@@ -1938,6 +2306,35 @@ fitCensoringModels <- function(clones,
     fitDenominator <- function(prior) {
       .fitPooledRows(pooled, fitCovariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, prior, fitCensoringModelsArgs, refit = cyclopsRefit(FALSE))
     }
+    if (!is.null(timeVarying)) {
+      # The model with covariates on the pieces of the persons, with the baseline covariates of the person
+      # (once per person with parent rows, the persons of fitCovariates) and the time-varying ones of the
+      # piece; the interaction keep check uses each person's covariates and lastInterval
+      # (.covariateReach()). The numerator keeps the person rows.
+      pieces <- .createPooledPieces(covariateData, fitSet, fitIntervals, structural = length(structuralIds) > 0, parentIds = parentRows)
+      piecesPerPerson <- pieces$piecesPerPerson
+      .createPieceCovariates(covariateData, baseline = !parentRows)
+      presentTimeVaryingIds <- .andromedaSql(covariateData, "
+        SELECT DISTINCT pieceCovariates.covariateId
+        FROM pieceCovariates
+        INNER JOIN (SELECT DISTINCT covariateId FROM tvValues) timeVaryingIds
+          ON pieceCovariates.covariateId = timeVaryingIds.covariateId
+        ORDER BY pieceCovariates.covariateId;")$covariateId
+      denominatorRowCount <- pieces$nRows
+      piecesReach <- .covariateReach(covariateData, pieces$persons)
+      if (!is.null(refit)) {
+        denominatorRowPersons <- tibble(rowId = pieces$piecePersons$pieceId, personRowId = pieces$piecePersons$personRowId)
+        denominatorRowWeights <- tibble(rowId = denominatorRowPersons$rowId, weights = fitSet[["frequency"]][match(denominatorRowPersons$personRowId, fitSet$rowId)])
+      }
+      denominatorData <- function() {
+        .fitPooledRows(pieces, covariateData$pieceCovariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, prior, fitCensoringModelsArgs, buildOnly = TRUE, covariateReach = piecesReach,
+                       parentCovariates = if (parentRows) fitCovariates)
+      }
+      fitDenominator <- function(prior) {
+        .fitPooledRows(pieces, covariateData$pieceCovariates, basis, basisIds, presentBasisIds, interactionRef, interactionBasis, rowIntervals, prior, fitCensoringModelsArgs, refit = cyclopsRefit(FALSE), covariateReach = piecesReach,
+                       parentCovariates = if (parentRows) fitCovariates)
+      }
+    }
   }
   if (!is.null(refit)) {
     # With frequency weights, the intercept-only model is the log-odds of the weighted rows:
@@ -1945,25 +2342,42 @@ fitCensoringModels <- function(clones,
     rowEvents <- sum(fitSet[["frequency"]][fitSet$y == 1 & fitSet$lastInterval %in% fitIntervals])
     interceptOnly <- function() c("(Intercept)" = stats::qlogis(rowEvents / nRows))
   }
+  # Whether the model with covariates is fit, and its covariates (with the time-varying ones):
+  fitWithCovariates <- length(covariateIds) > 0 && events > 0 && nRows > 0
+  modelCovariateIds <- covariateIds
+  if (!is.null(timeVarying)) {
+    if (reuse) {
+      presentTimeVaryingIds <- intersect(timeVaryingIds, entry$covariateIds)
+    }
+    if (is.null(denominatorRowCount)) {
+      denominatorRowCount <- nRows
+    }
+    modelCovariateIds <- c(covariateIds, presentTimeVaryingIds)
+    # A structural zero alone (no other covariates) still takes its rows out of the model:
+    fitWithCovariates <- (length(modelCovariateIds) > 0 || length(structuralIds) > 0) && events > 0 && denominatorRowCount > 0
+  }
   if (buildOnly) {
     # The full data's Cyclops data of the numerator (when a model with a time basis fits it) and of the
     # model with covariates, for replicates to refit:
     built <- list(
       signature = signature,
-      tidySignature = attr(covariateData, "tidySignature"),
+      tidySignature = tidySignature,
       persons = fitSet$rowId,
       rowPersons = if (engine == "lr") rowPersons else pooled$persons$rowId,
       presentBasisIds = presentBasisIds,
-      covariateIds = covariateIds,
+      covariateIds = modelCovariateIds,
       interactionRef = interactionRef,
       extraIds = list()
     )
+    if (!is.null(denominatorRowPersons)) {
+      built$denominatorRowPersons <- denominatorRowPersons
+    }
     if (nRows > 0 && events > 0 && length(presentBasisIds) > 0 && fitCensoringModelsArgs$timeBasis$type != "indicator") {
       data <- numeratorData()
       built$numeratorData <- if (engine == "lr") data else data$cyclopsData
       built$extraIds$numerator <- data$extraIds
     }
-    if (length(covariateIds) > 0 && events > 0 && nRows > 0) {
+    if (fitWithCovariates) {
       data <- denominatorData()
       built$denominatorData <- if (engine == "lr") data else data$cyclopsData
       built$extraIds$denominator <- data$extraIds
@@ -2007,27 +2421,44 @@ fitCensoringModels <- function(clones,
   error <- "OK"
   linearPredictor <- rep(0, nrow(riskSet))
   interactionPredictions <- tibble(rowId = integer(0), columnIndex = integer(0), value = numeric(0))
-  if (length(covariateIds) > 0 && events > 0 && nRows > 0) {
-    error <- .checkHighCorrelation(covariateData, fitSet, fitCensoringModelsArgs)
+  timeVaryingPredictions <- tibble(rowId = integer(0), fromInterval = integer(0), toInterval = integer(0), value = numeric(0))
+  fitted <- FALSE
+  if (fitWithCovariates) {
+    if (is.null(timeVarying)) {
+      error <- .checkHighCorrelation(covariateData, fitSet, fitCensoringModelsArgs)
+    } else {
+      error <- if (length(covariateIds) > 0) .checkHighCorrelation(covariateData, fitSet, fitCensoringModelsArgs)
+      if (is.null(error)) {
+        error <- checks$error
+      }
+    }
     if (is.null(error)) {
       error <- "OK"
-      # The interaction columns are not excluded, so they are penalized like the covariates:
+      # The interaction columns are not excluded, so they are penalized like the covariates. Custom
+      # time-varying covariates are not penalized (unless penalizeCustomTimeVaryingCovariates = TRUE):
       if (!reuse) {
-        prior <- .restrictPrior(prior, covariateIds, unpenalizedIds = c(0, presentBasisIds))
+        prior <- .restrictPrior(prior, modelCovariateIds, unpenalizedIds = c(0, presentBasisIds, intersect(unpenalizedTimeVaryingIds, presentTimeVaryingIds)))
       }
       if (reuse) {
-        prior <- .restrictPrior(prior, entry$covariateIds, unpenalizedIds = c(0, presentBasisIds))
+        prior <- .restrictPrior(prior, entry$covariateIds, unpenalizedIds = c(0, presentBasisIds, intersect(unpenalizedTimeVaryingIds, presentTimeVaryingIds)))
       }
       cyclopsFit <- fitDenominator(prior)
       if (is.character(cyclopsFit)) {
         error <- cyclopsFit
       } else {
+        fitted <- TRUE
         coefficients <- cyclopsFit$coefficients
         priorVariance <- .getPriorVariance(prior, cyclopsFit$fit)
         isInteraction <- names(coefficients) %in% as.character(interactionRef$interactionId)
-        covariateCoefficients <- coefficients[!names(coefficients) %in% c("(Intercept)", as.character(basisIds)) & !isInteraction]
+        isTimeVarying <- names(coefficients) %in% as.character(presentTimeVaryingIds)
+        covariateCoefficients <- coefficients[!names(coefficients) %in% c("(Intercept)", as.character(basisIds)) & !isInteraction & !isTimeVarying]
         linearPredictor <- .computeLinearPredictor(covariateData, riskSet, covariateCoefficients)
         interactionPredictions <- .computeInteractionPredictions(covariateData, interactionRef, coefficients[isInteraction])
+        if (!is.null(timeVarying)) {
+          timeVaryingPredictions <- .timeVaryingPredictions(covariateData, coefficients[isTimeVarying], structuralIds)
+          # A structural zero is a coefficient of -Inf (a hazard of 0 where the covariate is not 0):
+          coefficients <- c(coefficients, stats::setNames(rep(-Inf, length(structuralIds)), as.character(structuralIds)))
+        }
       }
     }
     if (error != "OK") {
@@ -2036,7 +2467,48 @@ fitCensoringModels <- function(clones,
   }
   baseline <- .computeBaseline(coefficients, basis, basisIds, emptyIntervals, fullIntervals)
   numeratorBaseline <- .computeBaseline(numeratorCoefficients, basis, basisIds, emptyIntervals, fullIntervals)
-  if (.count(fitSet) < .count(riskSet) && fitCensoringModelsArgs$timeBasis$type == "indicator") {
+  numeratorBasis <- basis
+  numeratorBasisIds <- basisIds
+  numeratorEmptyIntervals <- emptyIntervals
+  numeratorFullIntervals <- fullIntervals
+  if (!is.null(removed)) {
+    # With a structural zero and the indicator basis, the numerator model keeps the intervals of all rows
+    # (numeratorGrid), so that its hazard is not 1 in an interval where only the rows of the structural
+    # zero do not initiate:
+    numeratorBasis <- numeratorGrid$basis
+    numeratorBasisIds <- -seq_len(ncol(numeratorBasis))
+    numeratorFullIntervals <- numeratorGrid$fullIntervals
+    numeratorEmptyIntervals <- setdiff(k, c(numeratorGrid$fitIntervals, numeratorFullIntervals))
+    numeratorCoefficients <- .indicatorNumeratorCoefficients(numeratorGrid, fitSet, numeratorBasisIds)
+    numeratorBaseline <- .computeBaseline(numeratorCoefficients, numeratorBasis, numeratorBasisIds, numeratorEmptyIntervals, numeratorFullIntervals)
+    if (!fitted) {
+      # The model is the numerator model:
+      coefficients <- numeratorCoefficients
+      baseline <- numeratorBaseline
+      basis <- numeratorBasis
+      basisIds <- numeratorBasisIds
+      emptyIntervals <- numeratorEmptyIntervals
+      fullIntervals <- numeratorFullIntervals
+      interactionBasis <- numeratorGrid$interactionBasis
+    }
+  }
+  if (.count(fitSet) < .count(riskSet) && fitCensoringModelsArgs$timeBasis$type == "indicator" && !is.null(timeVarying)) {
+    # As below, with the time-varying part of the linear predictor in the mean, and without the
+    # person-intervals of a structural zero (hazard 0) in the model with covariates:
+    allInitiations <- .tabulateFrequency(riskSet$lastInterval[riskSet$y == 1] + 1L, riskSet[["frequency"]][riskSet$y == 1], nIntervals)
+    allAtRisk <- rev(cumsum(rev(.tabulateFrequency(riskSet$lastInterval + 1L, riskSet[["frequency"]], nIntervals))))
+    sums <- .timeVaryingAtRiskSums(riskSet, linearPredictor, timeVaryingPredictions, nIntervals)
+    allLinearPredictor <- rev(cumsum(rev(.tabulateFrequency(riskSet$lastInterval + 1L, .frequency(riskSet) * linearPredictor, nIntervals))))
+    observed <- k[k %in% c(numeratorEmptyIntervals, numeratorFullIntervals) & allInitiations > 0 & allInitiations < allAtRisk]
+    numeratorBaseline[observed + 1L] <- stats::qlogis(allInitiations[observed + 1L] / allAtRisk[observed + 1L])
+    modelInitiations <- allInitiations - sums$structuralInitiations
+    modelAtRisk <- allAtRisk - sums$structuralAtRisk
+    observed <- k[k %in% c(emptyIntervals, fullIntervals) & modelInitiations > 0 & modelInitiations < modelAtRisk]
+    meanLinearPredictor <- (allLinearPredictor - sums$structuralLinearPredictor + sums$timeVarying) / modelAtRisk
+    baseline[observed + 1L] <- stats::qlogis(modelInitiations[observed + 1L] / modelAtRisk[observed + 1L]) - meanLinearPredictor[observed + 1L]
+    emptyIntervals <- setdiff(emptyIntervals, observed)
+    fullIntervals <- setdiff(fullIntervals, observed)
+  } else if (.count(fitSet) < .count(riskSet) && fitCensoringModelsArgs$timeBasis$type == "indicator") {
     # An interval with a hazard of 0 or 1 in the sample but not in the whole risk set gets the observed
     # hazard of the whole risk set (shifted by the mean linear predictor of its persons in the model
     # with covariates), so that persons outside the sample keep finite weights:
@@ -2064,7 +2536,7 @@ fitCensoringModels <- function(clones,
     as.character(interactionRef$covariateId[idx[!is.na(idx)]]),
     colnames(interactionBasis)[interactionRef$columnIndex[idx[!is.na(idx)]]]
   )
-  return(list(
+  model <- list(
     modelType = "logistic",
     coefficients = .renameBasisCoefficients(coefficients, basisIds, colnames(basis)),
     priorVariance = priorVariance,
@@ -2084,7 +2556,7 @@ fitCensoringModels <- function(clones,
     ),
     intervals = dplyr::mutate(intervals, baseline = baseline),
     numerator = list(
-      coefficients = .renameBasisCoefficients(numeratorCoefficients, basisIds, colnames(basis)),
+      coefficients = .renameBasisCoefficients(numeratorCoefficients, numeratorBasisIds, colnames(numeratorBasis)),
       intervals = dplyr::mutate(intervals, baseline = numeratorBaseline)
     ),
     diagnostics = c(
@@ -2098,7 +2570,25 @@ fitCensoringModels <- function(clones,
       ),
       .sampleDiagnostics(riskSet, fitSet)
     )
-  ))
+  )
+  if (!is.null(timeVarying)) {
+    # The time-varying covariates in the model (with a coefficient, or a structural zero), the time-varying
+    # part of the linear predictor of every person of the risk set, and the diagnostics:
+    model$timeVarying <- list(
+      covariateIds = if (fitted) c(presentTimeVaryingIds, structuralIds) else numeric(0),
+      predictions = timeVaryingPredictions,
+      diagnostics = list(
+        piecesPerPerson = piecesPerPerson,
+        pieceStorage = if (engine == "plr") (if (parentRows) "parentRows" else "copied"),
+        cyclopsValues = budget$valuesOn,
+        cyclopsValuesWithoutTimeVarying = budget$valuesOff,
+        fitSample = fitSample,
+        predictionRows = nrow(timeVaryingPredictions),
+        levels = checks$levels
+      )
+    )
+  }
+  return(model)
 }
 
 # The interaction basis (intervals x columns) whose columns multiply every covariate: none, an indicator
@@ -2189,24 +2679,96 @@ fitCensoringModels <- function(clones,
 }
 
 # S(day | X) of a hazard model, the probability of no initiation on days 0..day (day <= horizon), for
-# the persons `rowIds` of its risk set.
-.computeHazardSurvival <- function(model, rowIds, day) {
-  person <- match(rowIds, model$predictions$rowId)
-  linearPredictor <- model$predictions$linearPredictor[person]
+# the persons `rowIds` of its risk set, computed for `blockSize` persons at a time (the intervals of a
+# block are a persons x intervals matrix; each person's result does not depend on the blocks; by default
+# a block holds about 2 million person-intervals, so that its memory does not grow with the horizon). With
+# time-varying covariates (`timeVarying`), the linear predictor of interval k adds the time-varying part
+# of the person's path, held at its value of the person's last interval at risk after it (for
+# computePositivity(); the weights do not use those days); a time-varying part of -Inf (a structural
+# zero) gives a hazard of 0, also in an interval whose baseline hazard is 1.
+.computeHazardSurvival <- function(model, rowIds, day, blockSize = NULL) {
   if (model$modelType == "cox") {
+    linearPredictor <- model$predictions$linearPredictor[match(rowIds, model$predictions$rowId)]
     return(exp(-.evaluateCumulativeHazard(model$baselineHazard, day + 1) * exp(linearPredictor)))
   }
   complete <- which(model$intervals$endDay <= day)
-  eta <- outer(linearPredictor, model$intervals$baseline[complete], "+")
+  if (is.null(blockSize)) {
+    blockSize <- max(1000L, 2000000L %/% max(1L, length(complete)))
+  }
+  linearPredictorOf <- .hazardLinearPredictorFunction(model, rowIds, complete)
+  survival <- numeric(length(rowIds))
+  for (block in split(seq_along(rowIds), (seq_along(rowIds) - 1L) %/% blockSize)) {
+    eta <- linearPredictorOf(block)
+    # log(1 - expit(eta)) = -log(1 + exp(eta)), and -eta for eta > 30 (in place, without ifelse()'s copies):
+    logOnePlus <- log1p(exp(eta))
+    large <- which(eta > 30)
+    logOnePlus[large] <- eta[large]
+    dim(logOnePlus) <- c(length(block), length(complete))
+    survival[block] <- exp(-rowSums(logOnePlus))
+  }
+  return(survival)
+}
+
+# A function of a block of persons (indices into `rowIds`, of a logistic hazard model's risk set) that
+# gives their linear predictor (persons x the intervals `complete`): `baseline` (by default the model's
+# intercept and time-basis part of those intervals) plus each person's linear predictor, interactions
+# and time-varying part, as .computeHazardSurvival() describes. With `baseline = 0` it is the covariate
+# part of the linear predictor.
+.hazardLinearPredictorFunction <- function(model, rowIds, complete) {
+  person <- match(rowIds, model$predictions$rowId)
+  linearPredictor <- model$predictions$linearPredictor[person]
   interactions <- model$interactions
+  values <- NULL
   if (!is.null(interactions) && nrow(interactions$predictions) > 0) {
     values <- matrix(0, nrow = nrow(model$predictions), ncol = ncol(interactions$basis))
     values[cbind(match(interactions$predictions$rowId, model$predictions$rowId), interactions$predictions$columnIndex)] <- interactions$predictions$value
-    eta <- eta + values[person, , drop = FALSE] %*% t(interactions$basis[complete, , drop = FALSE])
   }
-  # log(1 - expit(eta)) = -log(1 + exp(eta)):
-  logSurvival <- -ifelse(eta > 30, eta, log1p(exp(eta)))
-  return(exp(rowSums(matrix(logSurvival, nrow = length(rowIds)))))
+  timeVarying <- model$timeVarying$predictions
+  if (!is.null(timeVarying) && nrow(timeVarying) > 0) {
+    # Each episode's columns (intervals k + 1 among the complete ones), the last one held after the
+    # person's last interval at risk, and the episodes of each person (of the distinct `rowIds`):
+    lastInterval <- model$predictions$lastDay %/% model$timeBasis$intervalLength
+    toInterval <- ifelse(timeVarying$toInterval == lastInterval[match(timeVarying$rowId, model$predictions$rowId)], length(complete) - 1L, timeVarying$toInterval)
+    toInterval <- pmin(toInterval, length(complete) - 1L)
+    distinctRowIds <- unique(rowIds)
+    owner <- match(timeVarying$rowId, distinctRowIds)
+    used <- !is.na(owner) & timeVarying$fromInterval <= toInterval
+    # The episodes of each distinct row (by its index), and the distinct row of each of `rowIds`:
+    episodesOf <- split(which(used), factor(owner[used], levels = seq_along(distinctRowIds)))
+    rowOwner <- match(rowIds, distinctRowIds)
+  } else {
+    timeVarying <- NULL
+  }
+  return(function(block, baseline = model$intervals$baseline[complete]) {
+    eta <- outer(linearPredictor[block], baseline, "+")
+    if (!is.null(values)) {
+      eta <- eta + values[person[block], , drop = FALSE] %*% t(interactions$basis[complete, , drop = FALSE])
+    }
+    if (!is.null(timeVarying)) {
+      blockOwners <- rowOwner[block]
+      owners <- unique(blockOwners)
+      episodes <- unlist(episodesOf[owners], use.names = FALSE)
+      if (length(episodes) > 0) {
+        lengths <- toInterval[episodes] - timeVarying$fromInterval[episodes] + 1L
+        columns <- sequence(lengths, from = timeVarying$fromInterval[episodes] + 1L)
+        value <- rep(timeVarying$value[episodes], lengths)
+        if (anyDuplicated(blockOwners) == 0) {
+          # Each owner is one row of the block: add each episode's value to its cells in place
+          cells <- cbind(rep(match(owner[episodes], blockOwners), lengths), columns)
+          sums <- eta[cells] + value
+          sums[value == -Inf] <- -Inf
+          eta[cells] <- sums
+        } else {
+          partOf <- matrix(0, nrow = length(owners), ncol = length(complete))
+          partOf[cbind(rep(match(owner[episodes], owners), lengths), columns)] <- value
+          part <- partOf[match(blockOwners, owners), , drop = FALSE]
+          eta <- eta + part
+          eta[part == -Inf] <- -Inf
+        }
+      }
+    }
+    return(eta)
+  })
 }
 
 # S-bar(day) of a hazard model's numerator model (no covariates), the probability of no initiation on
@@ -2343,4 +2905,1292 @@ fitCensoringModels <- function(clones,
   names(coefficients)[!is.na(idx)] <- basisNames[idx[!is.na(idx)]]
   order <- c("(Intercept)", basisNames[basisNames %in% names(coefficients)])
   return(coefficients[c(order, setdiff(names(coefficients), order))])
+}
+
+# Time-varying covariates ---------------------------------------------------------------------------
+# With useTimeVaryingCovariates = TRUE (plan section 5), the initiation hazard models use the value L(k)
+# of the time-varying covariates of the data (timeVaryingCovariates, see CloneCensorWeightData-class) on
+# the first day of each interval k, and the natural-grace binary model at G their value on day G.
+
+# Does a censoring model use the time-varying covariates? Only with useTimeVaryingCovariates = TRUE, and
+# then the initiation hazard models (kind "hazard") and the binary model at G of an initiateWithin
+# strategy under graceRegime = "naturalGrace", fit on the persons who reach day G untreated, so that L(G)
+# is recorded before the decision it models. The other binary models (graceRegime = "binaryAtG", and that
+# of postGraceModel = "binary") keep the baseline covariates: L in them would change the definition of the
+# "binaryAtG" regime. `fitCensoringModelsArgs`: the settings or their list.
+.usesTimeVaryingCovariates <- function(fitCensoringModelsArgs, kind, type, graceRegime) {
+  if (!isTRUE(fitCensoringModelsArgs$useTimeVaryingCovariates)) {
+    return(FALSE)
+  }
+  return(kind == "hazard" || (identical(type, "initiateWithin") && identical(graceRegime, "naturalGrace")))
+}
+
+# The time-varying covariates the censoring models may use (includeCovariateIds and excludeCovariateIds
+# applied), sorted by covariateId: covariateId, covariateName, analysisId, transform, isBinary, `custom`
+# (those of createTimeVaryingCovariate() and of the simulator, not FeatureExtraction's) and `unpenalized`
+# (no prior, in the prior's excluded covariates, or custom without penalizeCustomTimeVaryingCovariates).
+.timeVaryingCovariateRef <- function(cloneCensorWeightData, fitCensoringModelsArgs) {
+  ref <- cloneCensorWeightData$timeVaryingCovariateRef |>
+    select("covariateId", "covariateName", "analysisId", "transform", "isBinary", "source") |>
+    collect()
+  if (length(fitCensoringModelsArgs$includeCovariateIds) != 0) {
+    ref <- ref[ref$covariateId %in% fitCensoringModelsArgs$includeCovariateIds, , drop = FALSE]
+  }
+  if (length(fitCensoringModelsArgs$excludeCovariateIds) != 0) {
+    ref <- ref[!ref$covariateId %in% fitCensoringModelsArgs$excludeCovariateIds, , drop = FALSE]
+  }
+  ref <- ref[order(ref$covariateId), , drop = FALSE]
+  prior <- fitCensoringModelsArgs$prior
+  ref$custom <- ref$source != "featureExtraction"
+  ref$unpenalized <- prior$priorType == "none" | ref$covariateId %in% prior$exclude |
+    (ref$custom & !isTRUE(fitCensoringModelsArgs$penalizeCustomTimeVaryingCovariates))
+  return(ref)
+}
+
+# Writes table `table` of `andromeda`: the time-varying covariates (of `ref`) of the persons `persons`
+# (rowId, lastInterval) on intervals of `intervalLength` days counted from day 0, as rowId, covariateId,
+# fromInterval, toInterval and covariateValue (not normalized). A row of the data for days s..e covers
+# interval k when s <= k * intervalLength <= e (the value on the interval's first day), so fromInterval =
+# ceil(s / intervalLength) and toInterval = floor(e / intervalLength), at most the person's lastInterval.
+# Rows that end on the data's endDay keep their value up to lastInterval when their transform keeps it
+# after endDay (everSinceIndex, lastValue, lastValueInRange); those of current and withinLast end there,
+# as nothing after endDay was extracted (plan section 4.5). Rows that cover no interval are left out.
+.mapTimeVaryingCovariates <- function(andromeda, table, persons, cloneCensorWeightData, ref, intervalLength) {
+  endDay <- as.integer(attr(cloneCensorWeightData, "metaData")$timeVaryingCovariates$endDay)
+  andromeda$tvPersons <- tibble(rowId = persons$rowId, lastInterval = as.integer(persons$lastInterval))
+  andromeda$tvRef <- tibble(
+    covariateId = as.numeric(ref$covariateId),
+    carryForward = as.integer(ref$transform %in% c("everSinceIndex", "lastValue", "lastValueInRange"))
+  )
+  andromeda$tvSource <- cloneCensorWeightData$timeVaryingCovariates
+  .andromedaExecute(andromeda, sprintf("
+    CREATE TABLE %s AS
+    SELECT rowId, covariateId, fromInterval, toInterval, covariateValue
+    FROM (
+      SELECT tvSource.rowId,
+        tvSource.covariateId,
+        CAST((tvSource.startDay + %d - 1) // %d AS INTEGER) AS fromInterval,
+        CAST(LEAST(
+          CASE WHEN tvRef.carryForward = 1 AND tvSource.endDay = %d THEN tvPersons.lastInterval ELSE tvSource.endDay // %d END,
+          tvPersons.lastInterval
+        ) AS INTEGER) AS toInterval,
+        tvSource.covariateValue
+      FROM tvSource
+      INNER JOIN tvPersons
+        ON tvSource.rowId = tvPersons.rowId
+      INNER JOIN tvRef
+        ON tvSource.covariateId = tvRef.covariateId
+    )
+    WHERE fromInterval <= toInterval;",
+    table, as.integer(intervalLength), as.integer(intervalLength), endDay, as.integer(intervalLength)
+  ))
+  andromeda$tvSource <- NULL
+  andromeda$tvRef <- NULL
+  andromeda$tvPersons <- NULL
+  invisible(NULL)
+}
+
+# .mapTimeVaryingCovariates() as a tibble (the reweight bootstrap's cache of the full risk set's values).
+.mapTimeVaryingCovariatesToTibble <- function(persons, cloneCensorWeightData, ref, intervalLength) {
+  andromeda <- Andromeda::andromeda()
+  on.exit(close(andromeda))
+  .mapTimeVaryingCovariates(andromeda, "tvMapped", persons, cloneCensorWeightData, ref, intervalLength)
+  return(collect(andromeda$tvMapped))
+}
+
+# The values of the time-varying covariates of `ref` on day `day` of the persons `rowIds` (rowId,
+# covariateId, covariateValue; non-zero values only).
+# The rows that cover day `day` (or, for the transforms that keep their value after the data's endDay,
+# end on endDay before it) are queried from the data, as .mapTimeVaryingCovariates() would map them with
+# daily intervals and lastInterval = day, without copying the table.
+.timeVaryingValuesOnDay <- function(cloneCensorWeightData, ref, rowIds, day) {
+  if (length(rowIds) == 0 || nrow(ref) == 0) {
+    return(tibble(rowId = integer(0), covariateId = numeric(0), covariateValue = numeric(0)))
+  }
+  endDay <- as.integer(attr(cloneCensorWeightData, "metaData")$timeVaryingCovariates$endDay)
+  ids <- as.numeric(ref$covariateId)
+  carryForward <- as.numeric(ref$covariateId[ref$transform %in% c("everSinceIndex", "lastValue", "lastValueInRange")])
+  day <- as.integer(day)
+  values <- cloneCensorWeightData$timeVaryingCovariates |>
+    filter(.data$covariateId %in% !!ids, .data$startDay <= !!day, .data$endDay >= !!day | (.data$endDay == !!endDay & .data$covariateId %in% !!carryForward)) |>
+    select("rowId", "covariateId", "covariateValue") |>
+    collect()
+  values <- values[values$rowId %in% rowIds, , drop = FALSE]
+  return(tibble(rowId = values$rowId, covariateId = values$covariateId, covariateValue = values$covariateValue))
+}
+
+# The time-varying covariates of a hazard model's risk set (`riskSet`: rowId, lastInterval and, in the
+# reweight bootstrap, frequency): table tvValues of `andromeda` (rowId, covariateId, fromInterval,
+# toInterval, covariateValue), each covariate divided by its largest absolute value over the risk set, as
+# FeatureExtraction normalizes the baseline covariates, and without the FeatureExtraction ones that fewer
+# persons have than FeatureExtraction's minFraction (0.001) of the risk set (`tidy`; no redundancy is
+# removed). With frequency weights a person counts `frequency` times. `mapped`: NULL, or the values
+# mapped for a larger risk set (.mapTimeVaryingCovariatesToTibble(), the reweight bootstrap's cache), from
+# which those of this risk set's persons are taken. Returns the IDs kept and the tidy signature of the
+# covariates (as .getRiskSetCovariateData() gives the baseline's: present, maxValue, deleted).
+.getRiskSetTimeVaryingCovariates <- function(andromeda, riskSet, cloneCensorWeightData, ref, intervalLength, mapped = NULL, tidy = TRUE) {
+  if (is.null(mapped)) {
+    .mapTimeVaryingCovariates(andromeda, "tvMapped", riskSet, cloneCensorWeightData, ref, intervalLength)
+  } else {
+    andromeda$tvMappedAll <- mapped
+    andromeda$tvRiskSetPersons <- tibble(rowId = riskSet$rowId)
+    .andromedaExecute(andromeda, "
+      CREATE TABLE tvMapped AS
+      SELECT tvMappedAll.*
+      FROM tvMappedAll
+      INNER JOIN tvRiskSetPersons
+        ON tvMappedAll.rowId = tvRiskSetPersons.rowId;")
+    andromeda$tvMappedAll <- NULL
+    andromeda$tvRiskSetPersons <- NULL
+  }
+  andromeda$tvFrequency <- tibble(rowId = riskSet$rowId, frequency = .frequency(riskSet))
+  stats <- .andromedaSql(andromeda, "
+    SELECT personValues.covariateId,
+      SUM(tvFrequency.frequency) AS persons,
+      MAX(personValues.maxValue) AS maxValue
+    FROM (
+      SELECT rowId, covariateId, MAX(ABS(covariateValue)) AS maxValue
+      FROM tvMapped
+      GROUP BY rowId, covariateId
+    ) personValues
+    INNER JOIN tvFrequency
+      ON personValues.rowId = tvFrequency.rowId
+    GROUP BY personValues.covariateId
+    ORDER BY personValues.covariateId;")
+  andromeda$tvFrequency <- NULL
+  deleted <- numeric(0)
+  if (tidy) {
+    minCount <- floor(0.001 * .count(riskSet))
+    featureExtraction <- stats$covariateId %in% ref$covariateId[!ref$custom]
+    deleted <- stats$covariateId[featureExtraction & stats$persons < minCount]
+  }
+  kept <- stats[!stats$covariateId %in% deleted & stats$maxValue > 0, , drop = FALSE]
+  andromeda$tvScale <- tibble(covariateId = as.numeric(kept$covariateId), maxValue = as.numeric(kept$maxValue))
+  .andromedaExecute(andromeda, "
+    CREATE TABLE tvValues AS
+    SELECT tvMapped.rowId,
+      tvMapped.covariateId,
+      tvMapped.fromInterval,
+      tvMapped.toInterval,
+      tvMapped.covariateValue / tvScale.maxValue AS covariateValue
+    FROM tvMapped
+    INNER JOIN tvScale
+      ON tvMapped.covariateId = tvScale.covariateId;")
+  andromeda$tvMapped <- NULL
+  andromeda$tvScale <- NULL
+  return(list(
+    covariateIds = as.numeric(kept$covariateId),
+    signature = list(present = as.numeric(stats$covariateId), maxValue = as.numeric(stats$maxValue), deleted = as.numeric(deleted))
+  ))
+}
+
+# The fit budget of a pooled logistic hazard model with time-varying covariates (plan section 5.3): the
+# values (one per Cyclops row for the intercept, plus the covariate values) the fit on `fitSet` holds
+# without (`off`) and with (`on`) them, from the persons' rows of `grid` (one subject per person, or one
+# per piece, for "plr"; the person-interval rows for "lr"), counted with frequency weights in DuckDB, and
+# the budget: maxPieceInflation times the values per person without them, times maxCohortSizeForFitting
+# (Inf without a budget). For "plr", the values with them are those the fit stores: with Cyclops parent
+# rows (.useParentRows()) the baseline covariates once per person, otherwise on every piece. For "plr" it
+# leaves table pieces (.createPooledPieces()) in `andromeda`, which the fit uses unless the caller removes
+# it (another sample, or a structural zero).
+.timeVaryingFitBudget <- function(andromeda, fitSet, grid, fitCensoringModelsArgs) {
+  andromeda$budgetPersons <- tibble(rowId = fitSet$rowId, lastInterval = as.integer(fitSet$lastInterval), frequency = .frequency(fitSet))
+  on.exit(andromeda$budgetPersons <- NULL)
+  piecesPerPerson <- c(mean = NA_real_, maximum = NA_real_)
+  if (fitCensoringModelsArgs$pooledLogisticEngine == "plr") {
+    pieces <- .createPooledPieces(andromeda, fitSet, grid$fitIntervals, outcomes = FALSE)
+    piecesPerPerson <- pieces$piecesPerPerson
+    # The baseline covariates per person, counted once:
+    .andromedaExecute(andromeda, "
+      CREATE TABLE budgetBaseline AS
+      SELECT rowId, COUNT(*) AS n
+      FROM covariates
+      WHERE rowId IN (SELECT rowId FROM budgetPersons)
+      GROUP BY rowId;")
+    on.exit(andromeda$budgetBaseline <- NULL, add = TRUE)
+    sizes <- .andromedaSql(andromeda, "
+      SELECT personSums.valuesOff,
+        personSums.personRows,
+        pieceSums.pieceRows,
+        pieceSums.copiedBaseline,
+        timeVaryingSums.valuesTimeVarying
+      FROM (
+        SELECT SUM(budgetPersons.frequency * (1 + COALESCE(budgetBaseline.n, 0))) AS valuesOff,
+          SUM(budgetPersons.frequency) AS personRows
+        FROM budgetPersons
+        INNER JOIN (SELECT DISTINCT personRowId FROM pieces) withRows
+          ON budgetPersons.rowId = withRows.personRowId
+        LEFT JOIN budgetBaseline
+          ON budgetPersons.rowId = budgetBaseline.rowId
+      ) personSums
+      CROSS JOIN (
+        SELECT SUM(budgetPersons.frequency) AS pieceRows,
+          SUM(budgetPersons.frequency * COALESCE(budgetBaseline.n, 0)) AS copiedBaseline
+        FROM pieces
+        INNER JOIN budgetPersons
+          ON pieces.personRowId = budgetPersons.rowId
+        LEFT JOIN budgetBaseline
+          ON budgetPersons.rowId = budgetBaseline.rowId
+      ) pieceSums
+      CROSS JOIN (
+        SELECT COALESCE(SUM(budgetPersons.frequency), 0) AS valuesTimeVarying
+        FROM pieces
+        INNER JOIN budgetPersons
+          ON pieces.personRowId = budgetPersons.rowId
+        INNER JOIN tvValues
+          ON pieces.personRowId = tvValues.rowId
+            AND pieces.entry BETWEEN tvValues.fromInterval AND tvValues.toInterval
+      ) timeVaryingSums;")
+    sizes$valuesOn <- if (.useParentRows(fitCensoringModelsArgs)) {
+      # The baseline covariates once per person, a row per piece, the time-varying values per piece:
+      sizes$valuesOff - sizes$personRows + sizes$pieceRows + sizes$valuesTimeVarying
+    } else {
+      sizes$pieceRows + sizes$copiedBaseline + sizes$valuesTimeVarying
+    }
+  } else {
+    counts <- cumsum(tabulate(grid$fitIntervals + 1L, nbins = grid$nIntervals))
+    andromeda$budgetIntervals <- tibble(k = c(-1L, seq_len(grid$nIntervals) - 1L), cum = c(0, counts))
+    on.exit(andromeda$budgetIntervals <- NULL, add = TRUE)
+    sizes <- .andromedaSql(andromeda, "
+      SELECT
+        (SELECT SUM(budgetPersons.frequency * budgetIntervals.cum * (1 + COALESCE(baseline.n, 0)))
+          FROM budgetPersons
+          INNER JOIN budgetIntervals
+            ON budgetPersons.lastInterval = budgetIntervals.k
+          LEFT JOIN (SELECT rowId, COUNT(*) AS n FROM covariates GROUP BY rowId) baseline
+            ON budgetPersons.rowId = baseline.rowId) AS valuesOff,
+        (SELECT COALESCE(SUM(budgetPersons.frequency * (lastRows.cum - firstRows.cum)), 0)
+          FROM tvValues
+          INNER JOIN budgetPersons
+            ON tvValues.rowId = budgetPersons.rowId
+          INNER JOIN budgetIntervals lastRows
+            ON tvValues.toInterval = lastRows.k
+          INNER JOIN budgetIntervals firstRows
+            ON tvValues.fromInterval - 1 = firstRows.k) AS valuesTimeVarying;")
+    sizes$valuesOn <- sizes$valuesOff + sizes$valuesTimeVarying
+  }
+  valuesOff <- as.numeric(sizes$valuesOff)
+  valuesOn <- as.numeric(sizes$valuesOn)
+  valuesOff[is.na(valuesOff)] <- 0
+  valuesOn[is.na(valuesOn)] <- 0
+  inflation <- fitCensoringModelsArgs$maxPieceInflation
+  maxSize <- fitCensoringModelsArgs$maxCohortSizeForFitting
+  nFit <- .count(fitSet)
+  budget <- if (is.infinite(inflation) || maxSize == 0 || nFit == 0) Inf else inflation * valuesOff / nFit * maxSize
+  return(list(valuesOff = valuesOff, valuesOn = valuesOn, budget = budget, piecesPerPerson = piecesPerPerson))
+}
+
+# Applies the fit budget (.timeVaryingFitBudget()) to the persons `fitSet` a hazard model would be fit on:
+# returns them, or, when the fit would exceed its budget, a uniform sample of fewer persons drawn with
+# `seed` (pieceInflationAction = "reduceSample", with a message) or stops ("stop"). Returns the fit set,
+# the budget and the sizes of the sample before and after.
+.applyTimeVaryingFitBudget <- function(andromeda, fitSet, grid, fitCensoringModelsArgs, seed, description) {
+  budget <- .timeVaryingFitBudget(andromeda, fitSet, grid, fitCensoringModelsArgs)
+  before <- .count(fitSet)
+  if (budget$valuesOn > budget$budget) {
+    if (fitCensoringModelsArgs$pieceInflationAction == "stop") {
+      stop(sprintf(
+        "With its time-varying covariates, the %s would hold %.4g values, more than its budget of %.4g: maxPieceInflation = %g times the %.4g values per person without them, at maxCohortSizeForFitting = %d persons. Use fewer time-varying covariates, lastValueInRange instead of lastValue, a concept restriction for the FeatureExtraction covariates, a longer intervalLength, or pieceInflationAction = \"reduceSample\"",
+        description, budget$valuesOn, budget$budget, fitCensoringModelsArgs$maxPieceInflation, budget$valuesOff / before,
+        as.integer(fitCensoringModelsArgs$maxCohortSizeForFitting)
+      ), call. = FALSE)
+    }
+    size <- max(1, floor(before * budget$budget / budget$valuesOn))
+    sampled <- suppressMessages(if (is.null(fitSet[["frequency"]])) {
+      .sampleRiskSet(fitSet, size, seed, description)
+    } else {
+      .sampleWeightedRiskSet(fitSet, size, seed, description)
+    })
+    if (.count(sampled) < before) {
+      message(sprintf(
+        "Fitting the %s on a uniform sample of %d of its %d persons (maxPieceInflation): with its time-varying covariates the fit would hold %.4g values, more than its budget of %.4g (maxPieceInflation = %g times the values without them at maxCohortSizeForFitting persons)",
+        description, as.integer(size), as.integer(before), budget$valuesOn, budget$budget, fitCensoringModelsArgs$maxPieceInflation
+      ))
+      fitSet <- sampled
+    } else {
+      message(sprintf(
+        "Fitting the %s on all its %d persons although its time-varying covariates exceed the fit budget (maxPieceInflation): a sample of %d has no initiations",
+        description, as.integer(before), as.integer(size)
+      ))
+    }
+  }
+  return(list(fitSet = fitSet, budget = budget, before = before, after = .count(fitSet)))
+}
+
+# The sums of the time-varying covariates (tvValues of `andromeda`) over the person-intervals of a hazard
+# model's fit (the persons of `fitSet`, intervals `fitIntervals` up to their lastInterval), from their
+# episodes, never expanded: per covariate, the person-intervals (`rows`) and initiations (`events`) with it
+# non-zero, and sx, sxx and sxy (the sums of its value, squared value, and value at initiations); and the
+# totals `n` and `sy`. Frequency-weighted. With `structural`, without the person-intervals of the runs of
+# the structural zeros (tvStructuralRuns, .createStructuralRuns()), which leave the model with
+# covariates, and their initiations.
+.timeVaryingFitSums <- function(andromeda, fitSet, fitIntervals, nIntervals, structural = FALSE) {
+  counts <- cumsum(tabulate(fitIntervals + 1L, nbins = nIntervals))
+  frequency <- .frequency(fitSet)
+  yFit <- fitSet$y == 1 & fitSet$lastInterval %in% fitIntervals
+  structuralRows <- 0
+  if (structural) {
+    runs <- collect(andromeda$tvStructuralRuns)
+    person <- match(runs$rowId, fitSet$rowId)
+    runs <- runs[!is.na(person), , drop = FALSE]
+    person <- person[!is.na(person)]
+    cum <- c(0, counts)
+    structuralRows <- sum(frequency[person] * (cum[runs$toInterval + 2L] - cum[runs$fromInterval + 1L]))
+    inRun <- runs$fromInterval <= fitSet$lastInterval[person] & fitSet$lastInterval[person] <= runs$toInterval
+    yFit[person[inRun]] <- FALSE
+  }
+  andromeda$sumIntervals <- tibble(k = c(-1L, seq_len(nIntervals) - 1L), cum = c(0, counts))
+  andromeda$sumPersons <- tibble(rowId = fitSet$rowId, lastInterval = as.integer(fitSet$lastInterval), yFit = as.integer(yFit), frequency = frequency)
+  sums <- .andromedaSql(andromeda, "
+    SELECT tvValues.covariateId,
+      SUM(sumPersons.frequency * (lastRows.cum - firstRows.cum)) AS rows,
+      SUM(CASE WHEN sumPersons.yFit = 1 AND sumPersons.lastInterval BETWEEN tvValues.fromInterval AND tvValues.toInterval
+        THEN sumPersons.frequency ELSE 0 END) AS events,
+      SUM(sumPersons.frequency * tvValues.covariateValue * (lastRows.cum - firstRows.cum)) AS sx,
+      SUM(sumPersons.frequency * tvValues.covariateValue * tvValues.covariateValue * (lastRows.cum - firstRows.cum)) AS sxx,
+      SUM(CASE WHEN sumPersons.yFit = 1 AND sumPersons.lastInterval BETWEEN tvValues.fromInterval AND tvValues.toInterval
+        THEN sumPersons.frequency * tvValues.covariateValue ELSE 0 END) AS sxy
+    FROM tvValues
+    INNER JOIN sumPersons
+      ON tvValues.rowId = sumPersons.rowId
+    INNER JOIN sumIntervals lastRows
+      ON tvValues.toInterval = lastRows.k
+    INNER JOIN sumIntervals firstRows
+      ON tvValues.fromInterval - 1 = firstRows.k
+    GROUP BY tvValues.covariateId
+    ORDER BY tvValues.covariateId;")
+  if (structural) {
+    # The parts of the episodes in the runs of the structural zeros:
+    inRuns <- .andromedaSql(andromeda, "
+      SELECT tvValues.covariateId,
+        SUM(sumPersons.frequency * (lastRows.cum - firstRows.cum)) AS rows,
+        SUM(sumPersons.frequency * tvValues.covariateValue * (lastRows.cum - firstRows.cum)) AS sx,
+        SUM(sumPersons.frequency * tvValues.covariateValue * tvValues.covariateValue * (lastRows.cum - firstRows.cum)) AS sxx
+      FROM tvValues
+      INNER JOIN tvStructuralRuns
+        ON tvValues.rowId = tvStructuralRuns.rowId
+          AND tvStructuralRuns.fromInterval <= tvValues.toInterval
+          AND tvStructuralRuns.toInterval >= tvValues.fromInterval
+      INNER JOIN sumPersons
+        ON tvValues.rowId = sumPersons.rowId
+      INNER JOIN sumIntervals lastRows
+        ON LEAST(tvValues.toInterval, tvStructuralRuns.toInterval) = lastRows.k
+      INNER JOIN sumIntervals firstRows
+        ON GREATEST(tvValues.fromInterval, tvStructuralRuns.fromInterval) - 1 = firstRows.k
+      GROUP BY tvValues.covariateId;")
+    index <- match(sums$covariateId, inRuns$covariateId)
+    for (column in c("rows", "sx", "sxx")) {
+      sums[[column]] <- sums[[column]] - ifelse(is.na(index), 0, inRuns[[column]][index])
+    }
+  }
+  andromeda$sumIntervals <- NULL
+  andromeda$sumPersons <- NULL
+  sums <- sums[sums$rows > 0, , drop = FALSE]
+  return(list(sums = sums, n = sum(frequency * counts[fitSet$lastInterval + 1L]) - structuralRows, sy = sum(frequency * yFit)))
+}
+
+# The binary time-varying covariates `ids` (tvValues of `andromeda`) whose coefficient is infinite in a
+# hazard model with one parameter per interval (the indicator time basis), from per-interval sums of
+# their episodes, never expanded: quasi-complete separation within the intervals, which the checks of
+# their levels over all intervals cannot show (for example a covariate that is zero for everyone in an
+# interval with many initiations, and that nobody with it zero initiates in the other intervals). Over
+# the intervals k of `fitIntervals`, with e0 and e1 the initiations with the covariate zero and non-zero,
+# and n0 and n1 the non-initiations: the coefficient tends to +Inf when no interval has e0 > 0 and
+# n1 > 0, to -Inf when none has e1 > 0 and n0 > 0, and is not identified when neither holds (the
+# covariate takes one value within every interval, so the time basis holds it). Frequency-weighted; with
+# `structural`, without the person-intervals of the structural zeros' runs (tvStructuralRuns) and their
+# initiations. Returns covariateId and direction ("+Inf", "-Inf", "basis").
+.timeVaryingIntervalSeparation <- function(andromeda, fitSet, fitIntervals, nIntervals, ids, structural = FALSE) {
+  none <- tibble(covariateId = numeric(0), direction = character(0))
+  if (length(ids) == 0 || length(fitIntervals) == 0 || nrow(fitSet) == 0) {
+    return(none)
+  }
+  frequency <- .frequency(fitSet)
+  yFit <- fitSet$y == 1 & fitSet$lastInterval %in% fitIntervals
+  removedAtRisk <- numeric(nIntervals)
+  if (structural) {
+    runs <- collect(andromeda$tvStructuralRuns)
+    person <- match(runs$rowId, fitSet$rowId)
+    runs <- runs[!is.na(person), , drop = FALSE]
+    person <- person[!is.na(person)]
+    inRun <- runs$fromInterval <= fitSet$lastInterval[person] & fitSet$lastInterval[person] <= runs$toInterval
+    yFit[person[inRun]] <- FALSE
+    removedAtRisk <- .intervalSums(runs$fromInterval, pmin(runs$toInterval, fitSet$lastInterval[person]), frequency[person], nIntervals)
+  }
+  # Per interval: the person-intervals and initiations of the model
+  atRisk <- rev(cumsum(rev(.tabulateFrequency(fitSet$lastInterval + 1L, frequency, nIntervals)))) - removedAtRisk
+  initiations <- .tabulateFrequency(fitSet$lastInterval[yFit] + 1L, frequency[yFit], nIntervals)
+  andromeda$separationIds <- tibble(covariateId = as.numeric(ids))
+  andromeda$separationPersons <- tibble(rowId = fitSet$rowId, lastInterval = as.integer(fitSet$lastInterval), yFit = as.integer(yFit), frequency = frequency)
+  on.exit({
+    andromeda$separationIds <- NULL
+    andromeda$separationPersons <- NULL
+  })
+  # The person-intervals with the covariate non-zero, as a difference array (+frequency at the first
+  # interval of an episode, -frequency after its last), less the parts of the episodes in the runs of the
+  # structural zeros:
+  structuralParts <- if (structural) "
+      UNION ALL
+      SELECT tvValues.covariateId, GREATEST(tvValues.fromInterval, tvStructuralRuns.fromInterval) AS k, -separationPersons.frequency AS delta
+      FROM tvValues
+      INNER JOIN separationIds ON tvValues.covariateId = separationIds.covariateId
+      INNER JOIN separationPersons ON tvValues.rowId = separationPersons.rowId
+      INNER JOIN tvStructuralRuns
+        ON tvValues.rowId = tvStructuralRuns.rowId
+          AND tvStructuralRuns.fromInterval <= tvValues.toInterval
+          AND tvStructuralRuns.toInterval >= tvValues.fromInterval
+      UNION ALL
+      SELECT tvValues.covariateId, LEAST(tvValues.toInterval, tvStructuralRuns.toInterval) + 1 AS k, separationPersons.frequency AS delta
+      FROM tvValues
+      INNER JOIN separationIds ON tvValues.covariateId = separationIds.covariateId
+      INNER JOIN separationPersons ON tvValues.rowId = separationPersons.rowId
+      INNER JOIN tvStructuralRuns
+        ON tvValues.rowId = tvStructuralRuns.rowId
+          AND tvStructuralRuns.fromInterval <= tvValues.toInterval
+          AND tvStructuralRuns.toInterval >= tvValues.fromInterval" else ""
+  deltas <- .andromedaSql(andromeda, sprintf("
+    SELECT covariateId, k, SUM(delta) AS delta
+    FROM (
+      SELECT tvValues.covariateId, tvValues.fromInterval AS k, separationPersons.frequency AS delta
+      FROM tvValues
+      INNER JOIN separationIds ON tvValues.covariateId = separationIds.covariateId
+      INNER JOIN separationPersons ON tvValues.rowId = separationPersons.rowId
+      UNION ALL
+      SELECT tvValues.covariateId, LEAST(tvValues.toInterval, separationPersons.lastInterval) + 1 AS k, -separationPersons.frequency AS delta
+      FROM tvValues
+      INNER JOIN separationIds ON tvValues.covariateId = separationIds.covariateId
+      INNER JOIN separationPersons ON tvValues.rowId = separationPersons.rowId%s
+    ) parts
+    WHERE k < %d
+    GROUP BY covariateId, k;", structuralParts, as.integer(nIntervals)))
+  events <- .andromedaSql(andromeda, "
+    SELECT tvValues.covariateId, separationPersons.lastInterval AS k, SUM(separationPersons.frequency) AS events
+    FROM tvValues
+    INNER JOIN separationIds ON tvValues.covariateId = separationIds.covariateId
+    INNER JOIN separationPersons
+      ON tvValues.rowId = separationPersons.rowId
+        AND separationPersons.yFit = 1
+        AND separationPersons.lastInterval BETWEEN tvValues.fromInterval AND tvValues.toInterval
+    GROUP BY tvValues.covariateId, separationPersons.lastInterval;")
+  inFit <- seq_len(nIntervals) %in% (fitIntervals + 1L)
+  perInterval <- function(k, value) {
+    if (length(k) == 0) {
+      return(numeric(nIntervals))
+    }
+    return(.tabulateFrequency(as.integer(k) + 1L, as.numeric(value), nIntervals))
+  }
+  direction <- vapply(as.numeric(ids), function(id) {
+    d <- deltas[deltas$covariateId == id, , drop = FALSE]
+    rows1 <- cumsum(perInterval(d$k, d$delta))
+    e <- events[events$covariateId == id, , drop = FALSE]
+    events1 <- perInterval(e$k, e$events)
+    events0 <- initiations - events1
+    nonEvents1 <- rows1 - events1
+    nonEvents0 <- (atRisk - rows1) - events0
+    plus <- !any(inFit & events0 > 0 & nonEvents1 > 0)
+    minus <- !any(inFit & events1 > 0 & nonEvents0 > 0)
+    if (plus && minus) "basis" else if (plus) "+Inf" else if (minus) "-Inf" else NA_character_
+  }, character(1))
+  return(tibble(covariateId = as.numeric(ids), direction = direction)[!is.na(direction), , drop = FALSE])
+}
+
+# The checks of a hazard model's time-varying covariates on its fit (plan section 5.1), from
+# .timeVaryingFitSums(). Per covariate and level (non-zero, zero) the person-intervals and initiations
+# (`levels`). For a covariate that is not penalized (`ref$unpenalized`): a non-zero level without
+# initiations is a structural zero (a contraindication), whose person-intervals leave the fit with a
+# hazard of 0, as an interval without initiations; a level without non-initiations (an indication, a
+# positivity violation for the strategies that do not initiate), or a zero level without initiations
+# (whose hazard of 0 the model cannot hold: it stores the non-zero values only), stops with stopOnError,
+# or else leaves the covariate out. And the high-correlation check (errorOnHighCorrelation) of every
+# covariate with initiation over the person-intervals, which catches a covariate recorded with the start
+# (lag 0): an error message (stopOnError = FALSE) or NULL; with `correlation = FALSE` it is not made.
+# `artifacts` (.timeVaryingSeparationArtifacts()): NULL, or the separations of a sample that the whole risk
+# set does not show, which are problems too. `intervalSeparation` (.timeVaryingIntervalSeparation()):
+# NULL, or the covariates separated within the intervals of the indicator time basis, problems too when
+# their levels pass the checks above. Returns the levels, the IDs with a structural zero
+# (`structuralIds`), those left out (`droppedIds`) and the error.
+.checkTimeVaryingSeparation <- function(fitSums, ref, fitCensoringModelsArgs, description, artifacts = NULL, correlation = TRUE, intervalSeparation = NULL) {
+  sums <- fitSums$sums
+  n <- fitSums$n
+  sy <- fitSums$sy
+  levels <- tibble(
+    covariateId = rep(as.numeric(sums$covariateId), each = 2),
+    level = rep(c("nonZero", "zero"), nrow(sums)),
+    personIntervals = as.vector(rbind(sums$rows, n - sums$rows)),
+    initiations = as.vector(rbind(sums$events, sy - sums$events))
+  )
+  result <- list(levels = levels, structuralIds = numeric(0), droppedIds = numeric(0), error = NULL)
+  if (nrow(sums) == 0 || sy == 0) {
+    return(result)
+  }
+  unpenalized <- sums$covariateId %in% ref$covariateId[ref$unpenalized] & !sums$covariateId %in% artifacts$covariateId
+  zeroRows <- n - sums$rows
+  zeroEvents <- sy - sums$events
+  indication <- unpenalized & ((sums$events == sums$rows) | (zeroRows > 0 & zeroEvents == zeroRows))
+  zeroWithout <- unpenalized & !indication & zeroRows > 0 & zeroEvents == 0
+  structural <- unpenalized & !indication & !zeroWithout & sums$events == 0
+  withinIntervals <- unpenalized & !indication & !zeroWithout & !structural & sums$covariateId %in% intervalSeparation$covariateId
+  name <- function(ids) .timeVaryingCovariateNames(ids, ref)
+  problems <- character(0)
+  for (i in which(indication | zeroWithout)) {
+    if (zeroWithout[i]) {
+      problems <- c(problems, sprintf(
+        "nobody initiates with time-varying covariate %s zero (%.0f person-intervals): every initiation has it non-zero",
+        name(sums$covariateId[i]), zeroRows[i]
+      ))
+    } else {
+      nonZero <- sums$events[i] == sums$rows[i]
+      problems <- c(problems, sprintf(
+        "everyone at risk initiates with time-varying covariate %s %s (%.0f of %.0f person-intervals), a positivity violation for the strategies that do not initiate",
+        name(sums$covariateId[i]), if (nonZero) "non-zero" else "zero",
+        if (nonZero) sums$events[i] else zeroEvents[i], if (nonZero) sums$rows[i] else zeroRows[i]
+      ))
+    }
+  }
+  for (i in which(withinIntervals)) {
+    direction <- intervalSeparation$direction[match(sums$covariateId[i], intervalSeparation$covariateId)]
+    problems <- c(problems, sprintf(
+      "with one parameter per interval (the indicator time basis), %s",
+      switch(direction,
+        "+Inf" = sprintf("in every interval either nobody with time-varying covariate %s zero initiates or everyone at risk with it non-zero does, so its coefficient would be infinite", name(sums$covariateId[i])),
+        "-Inf" = sprintf("in every interval either nobody with time-varying covariate %s non-zero initiates or everyone at risk with it zero does, so its coefficient would be minus infinite", name(sums$covariateId[i])),
+        sprintf("time-varying covariate %s takes one value within every interval of the fit, so the time basis holds it and its coefficient is not identified", name(sums$covariateId[i]))
+      )
+    ))
+  }
+  problems <- c(problems, artifacts$problem)
+  if (length(problems) > 0) {
+    text <- sprintf(
+      "The %s cannot be fit: %s. Leave these covariates out (excludeCovariateIds), or penalize them (penalizeCustomTimeVaryingCovariates = TRUE)%s",
+      description, paste(problems, collapse = "; "),
+      if (length(artifacts$problem) > 0) ", or fit the model on the whole risk set (maxCohortSizeForFitting = 0)" else ""
+    )
+    if (fitCensoringModelsArgs$stopOnError) {
+      stop(text, call. = FALSE)
+    }
+    message(text, ". Leaving them out (stopOnError = FALSE)")
+    result$droppedIds <- as.numeric(c(sums$covariateId[indication | zeroWithout | withinIntervals], artifacts$covariateId))
+  }
+  if (any(structural)) {
+    message(sprintf(
+      "The %s: nobody initiates with time-varying covariate %s non-zero (%s person-intervals), so their hazard of initiation is 0 and they leave the fit",
+      description, paste(name(sums$covariateId[structural]), collapse = ", "), paste(sprintf("%.0f", sums$rows[structural]), collapse = ", ")
+    ))
+    result$structuralIds <- as.numeric(sums$covariateId[structural])
+  }
+  if (correlation && fitCensoringModelsArgs$errorOnHighCorrelation && sy < n) {
+    checked <- !sums$covariateId %in% result$droppedIds
+    correlation <- (n * sums$sxy - sums$sx * sy) / sqrt((n * sums$sxx - sums$sx^2) * (n * sy - sy^2))
+    suspect <- checked & is.finite(correlation) & abs(correlation) >= 0.5
+    if (any(suspect)) {
+      message("High correlation between time-varying covariate(s) and initiation detected: ", paste(sums$covariateId[suspect], collapse = ", "))
+      error <- "High correlation between time-varying covariate(s) and initiation detected. Perhaps a covariate is recorded with the treatment's start (lagDays = 0), or encodes the treatment?"
+      if (fitCensoringModelsArgs$stopOnError) {
+        stop(error, call. = FALSE)
+      }
+      result$error <- error
+    }
+  }
+  return(result)
+}
+
+# "ID (name)" of time-varying covariates of `ref`, for messages.
+.timeVaryingCovariateNames <- function(ids, ref) {
+  names <- ref$covariateName[match(ids, ref$covariateId)]
+  return(sprintf("%.0f%s", ids, ifelse(is.na(names), "", sprintf(" (%s)", names))))
+}
+
+# The separations of .checkTimeVaryingSeparation() on a sample (`fitSums`) that the whole risk set does
+# not show, so that they are artifacts of the sample: a level in which everyone of the sample initiates
+# while persons of the whole risk set do not, or a zero level without initiations in the sample while
+# the whole risk set has some (`wholeSums`, .timeVaryingFitSums() of the whole risk set on the same fit
+# intervals); and a structural zero, whose hazard of 0 would also hold for the persons outside the sample,
+# while persons of the whole risk set initiate with it non-zero (`wholeAtRisk`, on every interval in which
+# the structural zero holds). `wholeSums` and `wholeAtRisk` are evaluated (lazily) only when the sample
+# has a separation. Returns covariateId and the `problem`.
+.timeVaryingSeparationArtifacts <- function(fitSums, wholeSums, wholeAtRisk, ref) {
+  sums <- fitSums$sums
+  none <- tibble(covariateId = numeric(0), problem = character(0))
+  if (nrow(sums) == 0 || fitSums$sy == 0) {
+    return(none)
+  }
+  unpenalized <- sums$covariateId %in% ref$covariateId[ref$unpenalized]
+  zeroRows <- fitSums$n - sums$rows
+  zeroEvents <- fitSums$sy - sums$events
+  nonZeroIndication <- sums$events == sums$rows
+  zeroIndication <- zeroRows > 0 & zeroEvents == zeroRows
+  zeroWithout <- !nonZeroIndication & !zeroIndication & zeroRows > 0 & zeroEvents == 0
+  structural <- !nonZeroIndication & !zeroIndication & !zeroWithout & sums$events == 0
+  if (!any(unpenalized & (nonZeroIndication | zeroIndication | zeroWithout | structural))) {
+    return(none)
+  }
+  whole <- function(wholeSums, column) {
+    value <- wholeSums$sums[[column]][match(sums$covariateId, wholeSums$sums$covariateId)]
+    return(ifelse(is.na(value), 0, value))
+  }
+  wholeRows <- whole(wholeSums, "rows")
+  wholeEvents <- whole(wholeSums, "events")
+  nonInitiating <- wholeRows - wholeEvents
+  zeroNonInitiating <- (wholeSums$n - wholeRows) - (wholeSums$sy - wholeEvents)
+  zeroInitiations <- wholeSums$sy - wholeEvents
+  structuralInitiations <- whole(wholeAtRisk, "events")
+  name <- .timeVaryingCovariateNames(sums$covariateId, ref)
+  problem <- ifelse(
+    nonZeroIndication & nonInitiating > 0,
+    sprintf("everyone at risk in the fit sample initiates with time-varying covariate %s non-zero, but %.0f person-intervals of the whole risk set with it do not", name, nonInitiating),
+    ifelse(
+      zeroIndication & zeroNonInitiating > 0,
+      sprintf("everyone at risk in the fit sample initiates with time-varying covariate %s zero, but %.0f person-intervals of the whole risk set with it zero do not", name, zeroNonInitiating),
+      ifelse(
+        zeroWithout & zeroInitiations > 0,
+        sprintf("nobody in the fit sample initiates with time-varying covariate %s zero, but %.0f initiations of the whole risk set have it zero", name, zeroInitiations),
+        ifelse(
+          structural & structuralInitiations > 0,
+          sprintf("nobody in the fit sample initiates with time-varying covariate %s non-zero, but %.0f initiations of the whole risk set have it non-zero, where the hazard of initiation would be 0", name, structuralInitiations),
+          NA_character_
+        )
+      )
+    )
+  )
+  artifact <- unpenalized & !is.na(problem)
+  return(tibble(covariateId = as.numeric(sums$covariateId[artifact]), problem = problem[artifact]))
+}
+
+# The checks of a hazard model's time-varying covariates on the persons `fitSet` it is fit on and its
+# `grid` (.checkTimeVaryingSeparation()), repeated on the person-intervals that remain after each
+# structural zero leaves the fit (tvStructuralRuns of `andromeda`, .createStructuralRuns()), since another
+# covariate can be separated only among them. When `fitSet` is a sample of the risk set `riskSet`, a
+# separation that the whole risk set does not show (.timeVaryingSeparationArtifacts()) is an artifact of
+# the sample: with `canRefit`, when the fit on the whole risk set stays within its budget
+# (.timeVaryingFitBudget()), the checks return `refit` (the whole risk set's grid and budget) at once, with
+# a message, for the caller to fit on the whole risk set; otherwise it is a problem (a stop, or the
+# covariate is left out). Returns the `levels` of the first check and the covariates with person-intervals
+# in it (`withRows`), `structuralIds`, `droppedIds`, the `error`, and the `grid` of the model with
+# covariates with the person-intervals the structural zeros take out of it (`removed`, indicator basis).
+.checkTimeVaryingFit <- function(andromeda, riskSet, fitSet, grid, horizon, ref, fitCensoringModelsArgs, description, canRefit) {
+  nIntervals <- grid$nIntervals
+  # The intervals in which everyone initiates: the persons of a structural zero who are at risk in them
+  # initiated too, so the structural zero holds outside them only.
+  fullIntervals <- grid$fullIntervals
+  sampled <- .count(fitSet) < .count(riskSet)
+  result <- list(levels = NULL, structuralIds = numeric(0), droppedIds = numeric(0), error = NULL, grid = grid, removed = NULL)
+  repeat {
+    structural <- length(result$structuralIds) > 0
+    checked <- function(sums) {
+      sums$sums <- sums$sums[!sums$sums$covariateId %in% c(result$structuralIds, result$droppedIds), , drop = FALSE]
+      return(sums)
+    }
+    fitSums <- checked(.timeVaryingFitSums(andromeda, fitSet, result$grid$fitIntervals, nIntervals, structural))
+    # With the indicator basis, the binary covariates without a penalty separated within its intervals:
+    intervalSeparation <- NULL
+    if (fitCensoringModelsArgs$timeBasis$type == "indicator") {
+      binaryIds <- ref$covariateId[ref$unpenalized & ref$isBinary == "Y"]
+      intervalSeparation <- .timeVaryingIntervalSeparation(andromeda, fitSet, result$grid$fitIntervals, nIntervals, intersect(fitSums$sums$covariateId, binaryIds), structural)
+    }
+    artifacts <- NULL
+    if (sampled) {
+      artifacts <- .timeVaryingSeparationArtifacts(
+        fitSums,
+        checked(.timeVaryingFitSums(andromeda, riskSet, result$grid$fitIntervals, nIntervals, structural)),
+        checked(.timeVaryingFitSums(andromeda, riskSet, setdiff(grid$k, fullIntervals), nIntervals, structural)),
+        ref
+      )
+      if (length(intervalSeparation$covariateId) > 0) {
+        # A separation within the intervals that the whole risk set does not show is an artifact of the sample:
+        whole <- .timeVaryingIntervalSeparation(andromeda, riskSet, result$grid$fitIntervals, nIntervals, intervalSeparation$covariateId, structural)
+        sampleOnly <- setdiff(intervalSeparation$covariateId, c(whole$covariateId, artifacts$covariateId))
+        artifacts <- dplyr::bind_rows(artifacts, tibble(
+          covariateId = as.numeric(sampleOnly),
+          problem = sprintf(
+            "the fit sample separates time-varying covariate %s within the intervals of the indicator time basis, but the whole risk set does not",
+            .timeVaryingCovariateNames(sampleOnly, ref)
+          )
+        ))
+        intervalSeparation <- intervalSeparation[intervalSeparation$covariateId %in% whole$covariateId, , drop = FALSE]
+      }
+      if (nrow(artifacts) > 0 && canRefit) {
+        wholeGrid <- .logisticHazardGrid(riskSet, horizon, fitCensoringModelsArgs)
+        if ("pieces" %in% names(andromeda)) {
+          andromeda$pieces <- NULL
+        }
+        wholeBudget <- .timeVaryingFitBudget(andromeda, riskSet, wholeGrid, fitCensoringModelsArgs)
+        if (wholeBudget$valuesOn <= wholeBudget$budget) {
+          message(sprintf(
+            "Fitting the %s on all its %d persons instead of a sample of %d: %s",
+            description, as.integer(.count(riskSet)), as.integer(.count(fitSet)), paste(artifacts$problem, collapse = "; ")
+          ))
+          if ("tvStructuralRuns" %in% names(andromeda)) {
+            andromeda$tvStructuralRuns <- NULL
+          }
+          return(list(refit = list(grid = wholeGrid, budget = wholeBudget)))
+        }
+        # (The pieces of the whole risk set are not those of the fit.)
+        if ("pieces" %in% names(andromeda)) {
+          andromeda$pieces <- NULL
+        }
+      }
+    }
+    checks <- .checkTimeVaryingSeparation(fitSums, ref, fitCensoringModelsArgs, description, artifacts, correlation = is.null(result$error), intervalSeparation = intervalSeparation)
+    if (is.null(result$levels)) {
+      result$levels <- checks$levels
+      result$withRows <- fitSums$sums$covariateId
+    }
+    result$droppedIds <- c(result$droppedIds, checks$droppedIds)
+    if (is.null(result$error)) {
+      result$error <- checks$error
+    }
+    if (length(checks$structuralIds) == 0) {
+      return(result)
+    }
+    result$structuralIds <- c(result$structuralIds, checks$structuralIds)
+    # The pieces of the budget hold the person-intervals of the structural zero:
+    if ("pieces" %in% names(andromeda)) {
+      andromeda$pieces <- NULL
+    }
+    .createStructuralRuns(andromeda, result$structuralIds, fullIntervals, nIntervals)
+    if (fitCensoringModelsArgs$timeBasis$type == "indicator") {
+      result$removed <- .structuralAtRisk(andromeda, fitSet, nIntervals)
+      result$grid <- .logisticHazardGrid(fitSet, horizon, fitCensoringModelsArgs, result$removed)
+    }
+  }
+}
+
+# The union of the episodes of the covariates with a structural zero (`structuralIds`) per person, without
+# the intervals `fullIntervals` (of 0..nIntervals - 1) in which everyone initiates: table tvStructuralRuns
+# (rowId, fromInterval, toInterval) of `andromeda`, from tvValues.
+.createStructuralRuns <- function(andromeda, structuralIds, fullIntervals, nIntervals) {
+  if ("tvStructuralRuns" %in% names(andromeda)) {
+    andromeda$tvStructuralRuns <- NULL
+  }
+  andromeda$tvStructuralIds <- tibble(covariateId = as.numeric(structuralIds))
+  # The intervals without fullIntervals, as ranges:
+  allowed <- setdiff(seq_len(nIntervals) - 1L, fullIntervals)
+  starts <- which(c(TRUE, diff(allowed) != 1L))
+  andromeda$tvAllowed <- tibble(fromInterval = as.integer(allowed[starts]), toInterval = as.integer(allowed[c(starts[-1] - 1L, length(allowed))]))
+  .andromedaExecute(andromeda, "
+    CREATE TABLE tvStructuralRuns AS
+    SELECT rowId, MIN(fromInterval) AS fromInterval, MAX(toInterval) AS toInterval
+    FROM (
+      SELECT rowId, fromInterval, toInterval,
+        SUM(newRun) OVER (PARTITION BY rowId ORDER BY fromInterval, toInterval ROWS UNBOUNDED PRECEDING) AS run
+      FROM (
+        SELECT rowId, fromInterval, toInterval,
+          CASE WHEN fromInterval <= MAX(toInterval) OVER (
+            PARTITION BY rowId ORDER BY fromInterval, toInterval
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+          ) + 1 THEN 0 ELSE 1 END AS newRun
+        FROM (
+          SELECT tvValues.rowId,
+            GREATEST(tvValues.fromInterval, tvAllowed.fromInterval) AS fromInterval,
+            LEAST(tvValues.toInterval, tvAllowed.toInterval) AS toInterval
+          FROM tvValues
+          INNER JOIN tvStructuralIds
+            ON tvValues.covariateId = tvStructuralIds.covariateId
+          INNER JOIN tvAllowed
+            ON tvAllowed.fromInterval <= tvValues.toInterval
+              AND tvAllowed.toInterval >= tvValues.fromInterval
+        )
+      )
+    )
+    GROUP BY rowId, run;")
+  andromeda$tvStructuralIds <- NULL
+  andromeda$tvAllowed <- NULL
+  invisible(NULL)
+}
+
+# Per interval (0..nIntervals - 1), the person-intervals (`atRisk`) and initiations of the persons of
+# `persons` (rowId, lastInterval, y, and frequency) that a structural zero (tvStructuralRuns of
+# `andromeda`) takes out of the hazard model with covariates. Frequency-weighted.
+.structuralAtRisk <- function(andromeda, persons, nIntervals) {
+  runs <- collect(andromeda$tvStructuralRuns)
+  person <- match(runs$rowId, persons$rowId)
+  runs <- runs[!is.na(person), , drop = FALSE]
+  person <- person[!is.na(person)]
+  frequency <- .frequency(persons)[person]
+  initiated <- persons$y[person] == 1 & persons$lastInterval[person] <= runs$toInterval
+  return(list(
+    atRisk = .intervalSums(runs$fromInterval, runs$toInterval, frequency, nIntervals),
+    initiations = .tabulateFrequency(persons$lastInterval[person][initiated] + 1L, frequency[initiated], nIntervals)
+  ))
+}
+
+# Per interval k (0..nIntervals - 1), the sum of `weight` over the episodes from..to that cover k (a
+# difference array).
+.intervalSums <- function(from, to, weight, nIntervals) {
+  if (length(from) == 0) {
+    return(numeric(nIntervals))
+  }
+  delta <- .tabulateFrequency(from + 1L, weight, nIntervals + 1L) - .tabulateFrequency(to + 2L, weight, nIntervals + 1L)
+  return(cumsum(delta)[seq_len(nIntervals)])
+}
+
+# The rows of the "plr" engine with time-varying covariates (plan section 5.3): each person of `fitSet`
+# with rows (the intervals of `fitIntervals` up to their lastInterval) is split into pieces on which the
+# time-varying covariates (tvValues of `andromeda`) are constant, cut at each fromInterval and
+# toInterval + 1. A piece is a Cyclops subject with the person's subjectId (so that cross-validation keeps
+# the pieces of a person in one fold), numbered in the order of person rowId and first interval: implicit
+# rows (entry, exit) when the fit intervals are consecutive, explicit rows (one per fit interval)
+# otherwise; y = 1 in the person's interval of initiation only. With `structural`, the pieces on which a
+# covariate with a structural zero is non-zero (tvStructuralRuns) are left out. Writes table pieces
+# (pieceId, personRowId, entry, exit) of `andromeda`, unless it has one of the same persons and intervals
+# (.timeVaryingFitBudget()), and, with `outcomes`, returns the Cyclops outcomes (intervals k + 1; with
+# `parentIds`, also the person's rowId as parentId, for Cyclops parent rows), the persons with pieces
+# (rowId, lastInterval), the number of person-interval rows, the pieces per person (mean, maximum) and the
+# persons of the pieces (pieceId, personRowId).
+.createPooledPieces <- function(andromeda, fitSet, fitIntervals, structural = FALSE, outcomes = TRUE, parentIds = FALSE) {
+  consecutive <- length(fitIntervals) > 0 && all(diff(fitIntervals) == 1L)
+  first <- if (length(fitIntervals) > 0) fitIntervals[1] else 0L
+  last <- if (length(fitIntervals) > 0) fitIntervals[length(fitIntervals)] else -1L
+  andromeda$pieceIntervals <- tibble(k = as.integer(fitIntervals))
+  if (!"pieces" %in% names(andromeda)) {
+    .createPieceTable(andromeda, fitSet, fitIntervals, structural)
+  }
+  counts <- .andromedaSql(andromeda, "SELECT personRowId, COUNT(*) AS n FROM pieces GROUP BY personRowId;")
+  piecesPerPerson <- c(mean = if (nrow(counts) == 0) NA_real_ else mean(counts$n), maximum = if (nrow(counts) == 0) NA_real_ else max(counts$n))
+  if (!outcomes) {
+    andromeda$pieceIntervals <- NULL
+    return(list(piecesPerPerson = piecesPerPerson))
+  }
+  pieces <- .andromedaSql(andromeda, "SELECT pieceId, personRowId, entry, exit FROM pieces ORDER BY pieceId;")
+  person <- match(pieces$personRowId, fitSet$rowId)
+  if (consecutive) {
+    yLast <- fitSet$y[person] == 1 & fitSet$lastInterval[person] <= last
+    outcomeRows <- tibble(
+      rowId = pieces$pieceId,
+      subjectId = fitSet$subjectId[person],
+      entry = as.integer(pieces$entry) + 1L,
+      exit = as.integer(pieces$exit) + 1L,
+      y = as.numeric(yLast & pieces$exit == pmin(fitSet$lastInterval[person], last)),
+      parentId = if (parentIds) pieces$personRowId
+    )
+    nRows <- sum(outcomeRows$exit - outcomeRows$entry + 1)
+  } else {
+    rows <- .andromedaSql(andromeda, "
+      SELECT pieces.pieceId, pieces.personRowId, pieceIntervals.k
+      FROM pieces
+      INNER JOIN pieceIntervals
+        ON pieceIntervals.k BETWEEN pieces.entry AND pieces.exit
+      ORDER BY pieces.pieceId, pieceIntervals.k;")
+    rowPerson <- match(rows$personRowId, fitSet$rowId)
+    outcomeRows <- tibble(
+      rowId = rows$pieceId,
+      subjectId = fitSet$subjectId[rowPerson],
+      interval = as.integer(rows$k) + 1L,
+      y = as.numeric(fitSet$y[rowPerson] == 1 & rows$k == fitSet$lastInterval[rowPerson]),
+      parentId = if (parentIds) rows$personRowId
+    )
+    nRows <- nrow(outcomeRows)
+  }
+  andromeda$pieceIntervals <- NULL
+  withPieces <- fitSet[fitSet$rowId %in% pieces$personRowId, , drop = FALSE]
+  return(list(
+    outcomes = outcomeRows,
+    persons = withPieces[, c("rowId", "lastInterval")],
+    nRows = nRows,
+    piecesPerPerson = piecesPerPerson,
+    piecePersons = tibble(pieceId = pieces$pieceId, personRowId = pieces$personRowId)
+  ))
+}
+
+# Table pieces of .createPooledPieces() (pieceIntervals of `andromeda` holds the fit intervals).
+.createPieceTable <- function(andromeda, fitSet, fitIntervals, structural) {
+  consecutive <- length(fitIntervals) > 0 && all(diff(fitIntervals) == 1L)
+  first <- if (length(fitIntervals) > 0) fitIntervals[1] else 0L
+  last <- if (length(fitIntervals) > 0) fitIntervals[length(fitIntervals)] else -1L
+  persons <- fitSet[fitSet$lastInterval >= first & length(fitIntervals) > 0, , drop = FALSE]
+  andromeda$piecePersons <- tibble(
+    rowId = persons$rowId,
+    first = as.integer(first),
+    lastK = as.integer(pmin(persons$lastInterval, last))
+  )
+  .andromedaExecute(andromeda, sprintf("
+    CREATE TABLE pieces AS
+    SELECT CAST(ROW_NUMBER() OVER (ORDER BY personRowId, entry) AS DOUBLE) AS pieceId,
+      personRowId,
+      entry,
+      exit
+    FROM (
+      SELECT cuts.rowId AS personRowId,
+        cuts.k AS entry,
+        COALESCE(LEAD(cuts.k) OVER (PARTITION BY cuts.rowId ORDER BY cuts.k) - 1, piecePersons.lastK) AS exit
+      FROM (
+        SELECT rowId, first AS k FROM piecePersons
+        UNION
+        SELECT tvValues.rowId, tvValues.fromInterval AS k
+        FROM tvValues
+        INNER JOIN piecePersons
+          ON tvValues.rowId = piecePersons.rowId
+        WHERE tvValues.fromInterval > piecePersons.first AND tvValues.fromInterval <= piecePersons.lastK
+        UNION
+        SELECT tvValues.rowId, tvValues.toInterval + 1 AS k
+        FROM tvValues
+        INNER JOIN piecePersons
+          ON tvValues.rowId = piecePersons.rowId
+        WHERE tvValues.toInterval + 1 > piecePersons.first AND tvValues.toInterval + 1 <= piecePersons.lastK
+      ) cuts
+      INNER JOIN piecePersons
+        ON cuts.rowId = piecePersons.rowId
+    ) allPieces
+    WHERE %s %s;",
+    if (structural) "NOT EXISTS (SELECT 1 FROM tvStructuralRuns WHERE tvStructuralRuns.rowId = allPieces.personRowId AND allPieces.entry BETWEEN tvStructuralRuns.fromInterval AND tvStructuralRuns.toInterval)" else "TRUE",
+    # Explicit rows: pieces without a fit interval have no rows.
+    if (consecutive) "" else "AND EXISTS (SELECT 1 FROM pieceIntervals WHERE pieceIntervals.k BETWEEN allPieces.entry AND allPieces.exit)"
+  ))
+  andromeda$piecePersons <- NULL
+  invisible(NULL)
+}
+
+# The covariates of the pieces (table pieces, .createPooledPieces()) of `andromeda`: table
+# pieceCovariates (rowId = pieceId, covariateId, covariateValue), the person's baseline covariates (unless
+# `baseline` is FALSE: Cyclops parent rows hold them once per person) and the time-varying ones in effect on
+# the piece.
+.createPieceCovariates <- function(andromeda, baseline = TRUE) {
+  .andromedaExecute(andromeda, paste0("
+    CREATE TABLE pieceCovariates AS", if (baseline) "
+    SELECT pieces.pieceId AS rowId,
+      covariates.covariateId,
+      covariates.covariateValue
+    FROM pieces
+    INNER JOIN covariates
+      ON pieces.personRowId = covariates.rowId
+    UNION ALL", "
+    SELECT pieces.pieceId AS rowId,
+      tvValues.covariateId,
+      tvValues.covariateValue
+    FROM pieces
+    INNER JOIN tvValues
+      ON pieces.personRowId = tvValues.rowId
+        AND pieces.entry BETWEEN tvValues.fromInterval AND tvValues.toInterval;"))
+  invisible(NULL)
+}
+
+# The time-varying part of the linear predictor of a hazard model (plan section 5.7) for every person of
+# its risk set (tvValues of `andromeda`): rowId, fromInterval, toInterval and value, on the segments of each
+# person's intervals (up to lastInterval) between the changes of the covariates with a non-zero
+# coefficient (`coefficients`, named by covariateId), non-zero values only. With covariates with a
+# structural zero (`structuralIds`), their runs (tvStructuralRuns, .createStructuralRuns(): where one of
+# them is non-zero, outside the intervals in which everyone initiates) give -Inf (a hazard of 0).
+.timeVaryingPredictions <- function(andromeda, coefficients, structuralIds) {
+  coefficients <- coefficients[coefficients != 0]
+  if (length(coefficients) == 0 && length(structuralIds) == 0) {
+    return(tibble(rowId = integer(0), fromInterval = integer(0), toInterval = integer(0), value = numeric(0)))
+  }
+  andromeda$tvCoefficients <- tibble(covariateId = as.numeric(names(coefficients)), beta = as.vector(coefficients))
+  .andromedaExecute(andromeda, paste0("
+    CREATE TABLE tvContributions AS
+    SELECT tvValues.rowId,
+      tvValues.fromInterval,
+      tvValues.toInterval,
+      tvCoefficients.beta * tvValues.covariateValue AS value
+    FROM tvValues
+    INNER JOIN tvCoefficients
+      ON tvValues.covariateId = tvCoefficients.covariateId",
+    if (length(structuralIds) > 0) "
+    UNION ALL
+    SELECT rowId, fromInterval, toInterval, CAST('-inf' AS DOUBLE) AS value
+    FROM tvStructuralRuns",
+    ";"
+  ))
+  # A sweep over each person's starts and ends (k = fromInterval and toInterval + 1): the segments run
+  # between consecutive ones, and their value is the running sum of the changes, O(contributions) instead
+  # of joining every segment to the contributions that cover it. The running counts of the structural runs
+  # (-Inf) and of the non-zero finite contributions give -Inf, and 0 exactly where none is left:
+  predictions <- .andromedaSql(andromeda, "
+    SELECT rowId,
+      fromInterval,
+      toInterval,
+      CASE WHEN structural > 0 THEN CAST('-inf' AS DOUBLE) ELSE total END AS value
+    FROM (
+      SELECT rowId,
+        k AS fromInterval,
+        LEAD(k) OVER (PARTITION BY rowId ORDER BY k) - 1 AS toInterval,
+        SUM(change) OVER (PARTITION BY rowId ORDER BY k ROWS UNBOUNDED PRECEDING) AS total,
+        SUM(activeChange) OVER (PARTITION BY rowId ORDER BY k ROWS UNBOUNDED PRECEDING) AS active,
+        SUM(structuralChange) OVER (PARTITION BY rowId ORDER BY k ROWS UNBOUNDED PRECEDING) AS structural
+      FROM (
+        SELECT rowId,
+          k,
+          SUM(change) AS change,
+          CAST(SUM(activeChange) AS INTEGER) AS activeChange,
+          CAST(SUM(structuralChange) AS INTEGER) AS structuralChange
+        FROM (
+          SELECT rowId,
+            fromInterval AS k,
+            CASE WHEN isinf(value) THEN 0 ELSE value END AS change,
+            CASE WHEN value <> 0 AND NOT isinf(value) THEN 1 ELSE 0 END AS activeChange,
+            CASE WHEN isinf(value) THEN 1 ELSE 0 END AS structuralChange
+          FROM tvContributions
+          UNION ALL
+          SELECT rowId,
+            toInterval + 1 AS k,
+            CASE WHEN isinf(value) THEN 0 ELSE -value END AS change,
+            CASE WHEN value <> 0 AND NOT isinf(value) THEN -1 ELSE 0 END AS activeChange,
+            CASE WHEN isinf(value) THEN -1 ELSE 0 END AS structuralChange
+          FROM tvContributions
+        ) changes
+        GROUP BY rowId, k
+      ) points
+    ) segments
+    WHERE toInterval IS NOT NULL
+      AND (structural > 0 OR (active > 0 AND total <> 0))
+    ORDER BY rowId, fromInterval;")
+  andromeda$tvCoefficients <- NULL
+  andromeda$tvContributions <- NULL
+  return(tibble(
+    rowId = as.integer(predictions$rowId),
+    fromInterval = as.integer(predictions$fromInterval),
+    toInterval = as.integer(predictions$toInterval),
+    value = as.numeric(predictions$value)
+  ))
+}
+
+# Per interval (0..nIntervals - 1), over the persons of the risk set `riskSet` (rowId, lastInterval, y,
+# frequency) and the time-varying part of their linear predictor (`predictions`, .timeVaryingPredictions()),
+# for the observed hazards that replace the hazards of 0 or 1 of a sample (.fitLogisticCensoringModel()):
+# the sum of the time-varying part over the persons at risk (`timeVarying`, finite values), and the
+# person-intervals, initiations and sum of `linearPredictor` of those with a structural zero (value -Inf),
+# whose hazard is 0. Frequency-weighted, by difference arrays: O(episodes + intervals).
+.timeVaryingAtRiskSums <- function(riskSet, linearPredictor, predictions, nIntervals) {
+  person <- match(predictions$rowId, riskSet$rowId)
+  frequency <- .frequency(riskSet)[person]
+  finite <- is.finite(predictions$value)
+  structural <- !finite
+  initiated <- structural & riskSet$y[person] == 1 & predictions$toInterval == riskSet$lastInterval[person]
+  return(list(
+    timeVarying = .intervalSums(predictions$fromInterval[finite], predictions$toInterval[finite], (frequency * predictions$value)[finite], nIntervals),
+    structuralAtRisk = .intervalSums(predictions$fromInterval[structural], predictions$toInterval[structural], frequency[structural], nIntervals),
+    structuralInitiations = .tabulateFrequency(predictions$toInterval[initiated] + 1L, frequency[initiated], nIntervals),
+    structuralLinearPredictor = .intervalSums(predictions$fromInterval[structural], predictions$toInterval[structural], (frequency * linearPredictor[person])[structural], nIntervals)
+  ))
+}
+
+# The separation check of the natural-grace binary model at G (plan section 5.1): per time-varying
+# covariate that is not penalized (`ref$unpenalized`) with values on day G (`values`: rowId,
+# covariateId, covariateValue of the risk set's rows), and level (non-zero, zero), the persons and
+# starters of the risk set (`levels`). The persons of a level in which nobody starts leave the fit with a
+# probability of 0 of starting on day G (the positivity warning of .warnNoNaturalGraceStarts() names it),
+# and those of a level in which everybody starts with a probability of 1; the check is repeated on the
+# persons who remain, since a level can be separated only among them. Returns the levels and the `fixed`
+# persons (rowId, propensityScore).
+.timeVaryingBinarySeparation <- function(riskSet, values, ref) {
+  values <- values[values$covariateId %in% ref$covariateId[ref$unpenalized], , drop = FALSE]
+  ids <- sort(unique(values$covariateId))
+  person <- match(values$rowId, riskSet$rowId)
+  fixed <- rep(NA_real_, nrow(riskSet))
+  levels <- NULL
+  repeat {
+    # Persons and starters with each covariate non-zero (one value per person and covariate), of those
+    # who remain:
+    remains <- is.na(fixed)
+    inFit <- remains[person]
+    covariate <- factor(values$covariateId[inFit], levels = ids)
+    persons <- as.vector(table(covariate))
+    starters <- as.vector(tapply(riskSet$y[person[inFit]], covariate, sum, default = 0))
+    remainLevels <- tibble(
+      covariateId = rep(ids, each = 2),
+      level = rep(c("nonZero", "zero"), length(ids)),
+      persons = as.vector(rbind(persons, sum(remains) - persons)),
+      starters = as.vector(rbind(starters, sum(riskSet$y[remains]) - starters))
+    )
+    if (is.null(levels)) {
+      levels <- remainLevels
+    }
+    separated <- remainLevels$persons > 0 & (remainLevels$starters == 0 | remainLevels$starters == remainLevels$persons)
+    if (!any(separated)) {
+      break
+    }
+    for (i in which(separated)) {
+      nonZero <- riskSet$rowId %in% values$rowId[values$covariateId == remainLevels$covariateId[i]]
+      inLevel <- if (remainLevels$level[i] == "nonZero") nonZero else !nonZero
+      fixed[inLevel & remains & is.na(fixed)] <- if (remainLevels$starters[i] == 0) 0 else 1
+    }
+  }
+  isFixed <- !is.na(fixed)
+  if (any(isFixed)) {
+    message(sprintf(
+      "The natural-grace binary model at day G: %d persons are in a level of a time-varying covariate in which nobody (or everybody) starts on day G, so their probability of starting on day G is 0 (or 1) and they leave the fit",
+      sum(isFixed)
+    ))
+  }
+  return(list(levels = levels, fixed = tibble(rowId = riskSet$rowId[isFixed], propensityScore = fixed[isFixed])))
+}
+
+# The binary model fit on the risk set without the persons that .timeVaryingBinarySeparation() fixed, for
+# the whole risk set `riskSet`: their fixed probabilities added to the predictions (not in the fit), the
+# numerator and counts of the whole risk set, and the element `timeVarying` (the time-varying covariates
+# in the model, and the levels of the separation check).
+.addTimeVaryingBinaryPersons <- function(model, riskSet, separation, ref) {
+  propensityScore <- rep(NA_real_, nrow(riskSet))
+  inFit <- rep(FALSE, nrow(riskSet))
+  fitted <- match(model$predictions$rowId, riskSet$rowId)
+  propensityScore[fitted] <- model$predictions$propensityScore
+  inFit[fitted] <- model$predictions$inFit
+  propensityScore[match(separation$fixed$rowId, riskSet$rowId)] <- separation$fixed$propensityScore
+  if (nrow(separation$fixed) > 0) {
+    model$predictions <- .riskSetPredictions(riskSet, inFit = inFit, propensityScore = propensityScore)
+    model$numerator$propensityScore <- if (nrow(riskSet) == 0) NA_real_ else mean(riskSet$y)
+    model$diagnostics$riskSetSize <- nrow(riskSet)
+    model$diagnostics$events <- sum(riskSet$y)
+    if (length(unique(riskSet$y)) == 2) {
+      model$diagnostics$auc <- as.numeric(CohortMethod::computePsAuc(tibble(treatment = riskSet$y, propensityScore = propensityScore)))
+    }
+  }
+  model$timeVarying <- list(
+    covariateIds = intersect(as.numeric(ref$covariateId), suppressWarnings(as.numeric(names(model$coefficients)))),
+    diagnostics = list(levels = separation$levels)
+  )
+  return(model)
+}
+
+# The rowIds of the persons of `riskSet` (rowId, y) that CohortMethod::createPs() fits on: the starters
+# and the non-starters, each down-sampled to maxCohortSizeForFitting (`maxSize`; 0: no sampling) by its
+# uniformSelect(), which takes evenly spaced persons in the order of rowId.
+.createPsFitRowIds <- function(riskSet, maxSize) {
+  rowIds <- sort(riskSet$rowId)
+  y <- riskSet$y[match(rowIds, riskSet$rowId)]
+  select <- function(items) {
+    if (maxSize == 0 || length(items) <= maxSize) {
+      return(items)
+    }
+    index <- if (maxSize == 1) floor((length(items) + 1) / 2) else floor(1 + (0:(maxSize - 1)) * (length(items) - 1) / (maxSize - 1))
+    return(items[index])
+  }
+  return(c(select(rowIds[y == 1]), select(rowIds[y == 0])))
+}
+
+# The custom time-varying covariates (values on day G of the persons the binary model at G is fit on,
+# `populationSize` persons) that are not penalized and that CohortMethod::createPs() keeps, to exclude from
+# the penalty: createPs() passes the prior to Cyclops as it is, and Cyclops stops on excluded covariates
+# that are not in the data. FeatureExtraction::tidyCovariateData() (non-temporal, minFraction 0.001,
+# removeRedundancy) deletes covariates per covariate and per analysis, and the custom analyses hold only
+# custom covariates, so its rules applied to their rows alone delete the same ones. They are applied here
+# to counts per covariate (no tidying): (a) a binary covariate (every value 1) of every person is
+# redundant; (b) in an analysis whose binary covariates left after (a) cover everyone (their persons sum to
+# populationSize), its most frequent covariate (then the lowest ID) is redundant, and the analysis's
+# covariates are exempt from (c); (c) a covariate of fewer persons than floor(0.001 * populationSize) is
+# infrequent.
+.keptCustomTimeVaryingIds <- function(values, ref, populationSize) {
+  ids <- ref$covariateId[ref$custom & ref$unpenalized]
+  custom <- values[values$covariateId %in% ref$covariateId[ref$custom], , drop = FALSE]
+  if (length(ids) == 0 || nrow(custom) == 0) {
+    return(numeric(0))
+  }
+  covariateIds <- sort(unique(custom$covariateId))
+  covariate <- match(custom$covariateId, covariateIds)
+  n <- tabulate(covariate, length(covariateIds))
+  binary <- tabulate(covariate[custom$covariateValue != 1], length(covariateIds)) == 0
+  analysisId <- ref$analysisId[match(covariateIds, ref$covariateId)]
+  deleted <- covariateIds[binary & n == populationSize]
+  left <- binary & !covariateIds %in% deleted
+  exempt <- numeric(0)
+  for (analysis in sort(unique(analysisId[left]))) {
+    if (sum(n[left & analysisId == analysis]) == populationSize) {
+      inAnalysis <- which(analysisId == analysis)
+      deleted <- c(deleted, covariateIds[inAnalysis[order(-n[inAnalysis], covariateIds[inAnalysis])][1]])
+      exempt <- c(exempt, covariateIds[inAnalysis])
+    }
+  }
+  deleted <- c(deleted, covariateIds[n < floor(0.001 * populationSize) & !covariateIds %in% exempt])
+  return(as.numeric(setdiff(intersect(ids, covariateIds), deleted)))
+}
+
+# The warnings of fits with time-varying covariates (plan section 3.3), once per call: the binary models
+# that keep the baseline covariates although the risks after G of their strategies need the time-varying
+# ones (rows 3, 4 and 8 of the plan's validity table); a lag of 0 days; models whose horizon (the last day
+# they use the covariates on) is after the data's endDay, after which the values are not updated (no
+# record after day endDay - lagDays is used: current and withinLast covariates are 0, the others keep
+# their value of day endDay); current or withinLast states shorter than the intervals of the pooled
+# logistic hazard model, which it may never see (it uses each interval's first day); and
+# includeCovariateIds that leave no time-varying covariate.
+.warnTimeVaryingCovariates <- function(strategies, cloneCensorWeightData, fitCensoringModelsArgs, ref, maxRiskEnd) {
+  metaData <- attr(cloneCensorWeightData, "metaData")$timeVaryingCovariates
+  endDay <- as.integer(metaData$endDay)
+  for (strategyId in seq_along(strategies)) {
+    strategy <- strategies[[strategyId]]
+    remedy <- NULL
+    if (strategy$type == "notInitiateWithin" && fitCensoringModelsArgs$postGraceModel == "binary") {
+      remedy <- "postGraceModel = \"hazard\""
+    } else if (strategy$type == "initiateWithin" && fitCensoringModelsArgs$graceRegime == "binaryAtG" && fitCensoringModelsArgs$initiateWithinModel == "binary") {
+      remedy <- "graceRegime = \"naturalGrace\""
+    }
+    if (!is.null(remedy)) {
+      warning(sprintf(
+        "The risks after day %d (graceEnd) of strategy %d (%s) are not adjusted for time-varying covariates: its binary censoring model at day %d keeps the baseline covariates. Consider %s",
+        as.integer(strategy$graceEnd), strategyId, strategy$label, as.integer(strategy$graceEnd), remedy
+      ), call. = FALSE)
+    }
+  }
+  if (identical(as.integer(metaData$lagDays), 0L)) {
+    warning("The time-varying covariates have lagDays = 0: their value on day k uses the records of day k, which can follow the treatment decision of day k (for example the visit at which a drug is prescribed). Extract them with lagDays = 1", call. = FALSE)
+  }
+  if (length(fitCensoringModelsArgs$includeCovariateIds) != 0 && nrow(ref) == 0) {
+    warning("useTimeVaryingCovariates = TRUE, but includeCovariateIds holds none of the time-varying covariates, so the censoring models use none", call. = FALSE)
+  }
+  transient <- ref[ref$transform %in% c("current", "withinLast"), , drop = FALSE]
+  held <- ref[!ref$transform %in% c("current", "withinLast"), , drop = FALSE]
+  label <- function(rows) paste(sprintf("%.0f (%s)", rows$covariateId, ifelse(is.na(rows$covariateName), rows$transform, rows$covariateName)), collapse = ", ")
+  horizons <- vapply(strategies, function(strategy) {
+    if (strategy$type == "neverInitiate") as.integer(maxRiskEnd) else as.integer(strategy$graceEnd)
+  }, integer(1))
+  usesAfter <- vapply(seq_along(strategies), function(i) {
+    .usesTimeVaryingCovariates(fitCensoringModelsArgs, if (strategies[[i]]$type == "initiateWithin" && fitCensoringModelsArgs$initiateWithinModel == "binary") "binary" else "hazard", strategies[[i]]$type, fitCensoringModelsArgs$graceRegime) &&
+      horizons[i] > endDay
+  }, logical(1))
+  if (any(usesAfter) && nrow(ref) > 0) {
+    # No record after day endDay - lagDays is used, whatever the transform:
+    effects <- c(
+      if (nrow(transient) > 0) sprintf("the current or withinLast covariates %s are 0", label(transient)),
+      if (nrow(held) > 0) sprintf("the everSinceIndex, lastValue or lastValueInRange covariates %s keep their value of day %d, so later onsets or values are not seen", label(held), endDay)
+    )
+    warning(sprintf(
+      "The censoring models of strategies %s use the time-varying covariates after day %d, the endDay of their extraction, but no record after day %d (endDay - lagDays) is used: %s. Extract the time-varying covariates with a later endDay",
+      paste(sprintf("%d (%s, through day %d)", which(usesAfter), vapply(strategies[usesAfter], function(strategy) strategy$label, character(1)), horizons[usesAfter]), collapse = ", "),
+      endDay, endDay - as.integer(metaData$lagDays), paste(effects, collapse = ", and ")
+    ), call. = FALSE)
+  }
+  if (nrow(transient) == 0) {
+    return(invisible(NULL))
+  }
+  intervalLength <- fitCensoringModelsArgs$timeBasis$intervalLength
+  usesHazard <- any(vapply(strategies, function(strategy) {
+    strategy$type != "initiateWithin" || strategy$graceStart > 0 || fitCensoringModelsArgs$initiateWithinModel == "hazard"
+  }, logical(1)))
+  if (usesHazard && fitCensoringModelsArgs$hazardModelType == "logistic" && intervalLength > 1) {
+    # The current covariates, and the withinLast ones with states shorter than an interval (their
+    # windowDays; states clipped at day 0 or at endDay aside):
+    withinLastIds <- as.numeric(transient$covariateId[transient$transform == "withinLast"])
+    short <- cloneCensorWeightData$timeVaryingCovariates |>
+      filter(.data$covariateId %in% !!withinLastIds, .data$startDay > 0, .data$endDay < !!endDay, .data$endDay - .data$startDay + 1 < !!as.integer(intervalLength)) |>
+      dplyr::distinct(.data$covariateId) |>
+      pull()
+    shortRows <- transient[transient$transform == "current" | transient$covariateId %in% short, , drop = FALSE]
+    if (nrow(shortRows) > 0) {
+      warning(sprintf(
+        "The pooled logistic hazard model uses the value of each time-varying covariate on the first day of each interval of %d days, so a state of the current or withinLast covariates %s that starts and ends within one interval is never seen. Use shorter intervals (intervalLength in createTimeBasis())",
+        as.integer(intervalLength), label(shortRows)
+      ), call. = FALSE)
+    }
+  }
+  invisible(NULL)
+}
+
+# The numerator model (intercept and indicator time basis) of a pooled logistic hazard model fit on the
+# rows of `grid` (.logisticHazardGrid() of `fitSet`), as .fitLogisticCensoringModel() fits it: the
+# observed hazard of each fit interval (the intercept that of the first, the basis columns `basisIds` the
+# differences), an intercept-only model without basis columns with rows, and an intercept of -Inf or Inf
+# without rows.
+.indicatorNumeratorCoefficients <- function(grid, fitSet, basisIds) {
+  frequency <- .frequency(fitSet)
+  nRows <- sum(frequency * findInterval(fitSet$lastInterval, grid$fitIntervals))
+  if (nRows == 0) {
+    return(c("(Intercept)" = if (0L %in% grid$fullIntervals) Inf else -Inf))
+  }
+  if (!any(colSums(grid$basis[grid$rowIntervals + 1L, , drop = FALSE] != 0) > 0)) {
+    rowEvents <- sum(frequency[fitSet$y == 1 & fitSet$lastInterval %in% grid$fitIntervals])
+    return(c("(Intercept)" = stats::qlogis(rowEvents / nRows)))
+  }
+  logOdds <- stats::qlogis(grid$initiations[grid$fitIntervals + 1L] / grid$atRisk[grid$fitIntervals + 1L])
+  coefficients <- c(logOdds[1], logOdds[-1] - logOdds[1])
+  names(coefficients) <- c("(Intercept)", as.character(basisIds))
+  return(coefficients)
 }

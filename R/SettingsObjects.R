@@ -258,6 +258,21 @@ TreatmentStrategy <- R6Class(
 #'                                          contain it, such as its ATC groups, which are ancestors of
 #'                                          the ingredient rather than descendants. Otherwise the
 #'                                          censoring models can stop with a high-correlation error.
+#'                                          Temporal settings (with `temporal` or `temporalSequence`
+#'                                          `TRUE`) are not allowed: the baseline covariates have one
+#'                                          value per person. For covariates that change after the
+#'                                          index date, use `timeVaryingCovariateSettings`.
+#' @param timeVaryingCovariateSettings      An object of type `TimeVaryingCovariateSettings` as created
+#'                                          using [createTimeVaryingCovariateSettings()], or `NULL` (the
+#'                                          default) for no time-varying covariates. The censoring
+#'                                          models use them only with `useTimeVaryingCovariates = TRUE`
+#'                                          in [createFitCensoringModelsArgs()], so one extraction serves
+#'                                          analyses with and without them. The value of a time-varying
+#'                                          covariate on day `d` is its state on day `d - lagDays`: a
+#'                                          record of day `k` acts from day `k + lagDays` (1 by
+#'                                          default), because it can follow the treatment decision of
+#'                                          day `k`. See [createTimeVaryingCovariate()] for the records
+#'                                          before the index date.
 #'
 #' @return
 #' An object of type `GetDbCloneCensorWeightDataArgs`.
@@ -273,7 +288,8 @@ createGetDbCloneCensorWeightDataArgs <- function(studyStartDate = "",
                                                  priorUseLookback = 365,
                                                  removeSubjectsWithPriorTreatment = TRUE,
                                                  maxCohortSize = 0,
-                                                 covariateSettings = FeatureExtraction::createDefaultCovariateSettings()) {
+                                                 covariateSettings = FeatureExtraction::createDefaultCovariateSettings(),
+                                                 timeVaryingCovariateSettings = NULL) {
   args <- list()
   for (name in names(formals())) {
     args[[name]] <- get(name)
@@ -293,6 +309,8 @@ GetDbCloneCensorWeightDataArgs <- R6Class(
     removeSubjectsWithPriorTreatment = NULL,
     maxCohortSize = NULL,
     covariateSettings = NULL,
+    # Left out of toList() when NULL, so settings without time-varying covariates keep their JSON:
+    timeVaryingCovariateSettings = NULL,
     validate = function() {
       errorMessages <- checkmate::makeAssertCollection()
       checkmate::assertCharacter(self$studyStartDate, len = 1, add = errorMessages)
@@ -303,19 +321,420 @@ GetDbCloneCensorWeightDataArgs <- R6Class(
       checkmate::assertFlag(self$removeSubjectsWithPriorTreatment, add = errorMessages)
       checkmate::assertInt(self$maxCohortSize, lower = 0, add = errorMessages)
       checkmate::assertList(self$covariateSettings, add = errorMessages)
+      checkmate::assertR6(self$timeVaryingCovariateSettings, "TimeVaryingCovariateSettings", null.ok = TRUE, add = errorMessages)
       checkmate::reportAssertions(collection = errorMessages)
       .dateCheck(self$studyStartDate)
       .dateCheck(self$studyEndDate)
+      # FeatureExtraction's temporal settings give one value per window or day, which the baseline
+      # covariates (one value per person) cannot hold:
+      covariateSettings <- if (inherits(self$covariateSettings, "covariateSettings")) list(self$covariateSettings) else self$covariateSettings
+      for (settings in covariateSettings) {
+        if (isTRUE(settings$temporal) || isTRUE(settings$temporalSequence)) {
+          stop("covariateSettings must not contain temporal covariate settings (temporal or temporalSequence = TRUE): the baseline covariates have one value per person. For covariates that change after the index date, use timeVaryingCovariateSettings (see createTimeVaryingCovariateSettings())")
+        }
+      }
     },
     toList = function() {
       asList <- super$toList()
       asList$covariateSettings <- CohortMethod::.convertAttrToMember(self$covariateSettings)
+      if (is.null(self$timeVaryingCovariateSettings)) {
+        asList$timeVaryingCovariateSettings <- NULL
+      }
       return(asList)
     },
     fromList = function(list, requireTyping) {
       super$fromList(list)
       if (requireTyping) {
         self$covariateSettings <- CohortMethod::.convertEmptyListToLogical(CohortMethod::.convertMemberToAttr(list$covariateSettings))
+        if (!is.null(self$timeVaryingCovariateSettings)) {
+          self$timeVaryingCovariateSettings <- TimeVaryingCovariateSettings$new(untypedList = self$timeVaryingCovariateSettings)
+        }
+      }
+    }
+  )
+)
+
+# Time-varying covariates --------------------------------------------------------------------------
+
+.timeVaryingDomains <- c("condition", "drug", "procedure", "measurement", "observation", "visit", "device", "cohort")
+.timeVaryingTransforms <- c("everSinceIndex", "withinLast", "current", "lastValue", "lastValueInRange")
+# Transform "current" needs records whose end date is known when they start:
+.currentDomains <- c("visit", "drug", "device")
+.valueDomains <- c("measurement", "observation")
+.lastValueTransforms <- c("lastValue", "lastValueInRange")
+
+#' Create a time-varying covariate
+#'
+#' @details
+#' A covariate of the censoring models whose value changes after the index date (day 0), built from the
+#' records of a concept set or of a cohort. Its value on day `d` is the state of its `transform` on day
+#' `d - lagDays` (`lagDays` of [createTimeVaryingCovariateSettings()], 1 by default), so a record of day
+#' `k` acts from day `k + lagDays`:
+#'
+#' - `"everSinceIndex"`: 1 if the person has a record on days `0..d - lagDays`. Records before the index
+#'   date are not used (that history belongs to the baseline covariates), so the value is 0 on days
+#'   `d < lagDays`.
+#' - `"withinLast"`: 1 if the person has a record on days `d - lagDays - windowDays + 1..d - lagDays`. The
+#'   window can reach before the index date.
+#' - `"current"`: 1 if a record's span (start to end date) covers day `d - lagDays`, including records that
+#'   began before the index date (an admission that began the day before index is current on day 0). Only
+#'   for the domains whose end date is known when the record starts: `"visit"`, `"drug"` (drug exposure
+#'   end dates must come from the days supply) and `"device"`. The end dates of conditions, eras and
+#'   cohorts are often set by later records, so the value of a day would depend on records after the
+#'   treatment decision of that day.
+#' - `"lastValue"`: the value (`value_as_number`, the mean of the day's values) of the latest day with a
+#'   value on days `-lookbackDays..d - lagDays`, and 0 before the first. "Not measured" is coded 0, so add
+#'   an `"everSinceIndex"` covariate of the same domain and concepts to tell it from a measured 0.
+#' - `"lastValueInRange"`: 1 if that latest value lies in `valueRange`. It changes only when the value
+#'   crosses the range, so it holds far fewer intervals than `"lastValue"`; covariates with adjacent
+#'   ranges give bins.
+#'
+#' The last two are for the domains `"measurement"` and `"observation"`. The value on day 0 of
+#' `"withinLast"`, `"current"` and the last-value transforms can be non-zero: it is then the state on day
+#' `-lagDays`, recorded before the index date. With `valueRange`, `"everSinceIndex"` and `"withinLast"`
+#' use only the records whose value lies in the range (a laboratory value as an event, for example
+#' creatinine above 2).
+#'
+#' The models use the covariates as main effects, so they assume that the initiation hazard depends on a
+#' covariate's history only through these values: encode the history that matters through the transform
+#' (for example `"everSinceIndex"` and `"withinLast"` covariates of the same concepts).
+#'
+#' The covariate ID is `id * 1000 + analysisId` (`analysisId` of [createTimeVaryingCovariateSettings()],
+#' 950 by default): with the default, `id = 1` gives covariate ID 1950. That ID is the one to use in
+#' `includeCovariateIds` and `excludeCovariateIds` of [createFitCensoringModelsArgs()], and the one in the
+#' results.
+#'
+#' @param id             An integer from 1 to 999999 that identifies the covariate in its list. It is
+#'                       not the covariate ID (see details).
+#' @param covariateName  The name of the covariate, used in output.
+#' @param domain         The domain of the records: `"condition"`, `"drug"`, `"procedure"`,
+#'                       `"measurement"`, `"observation"`, `"visit"`, `"device"`, or `"cohort"` (the
+#'                       cohort `cohortId`, whose start dates are the record dates).
+#' @param conceptIds     The concept IDs of the records. Required, except for domain `"cohort"`, which
+#'                       takes none.
+#' @param addDescendants Also use the descendants of `conceptIds`?
+#' @param cohortId       For domain `"cohort"` (required there, and only there): the cohort ID, in the
+#'                       exposure cohort table (`exposureDatabaseSchema.exposureTable` of
+#'                       [getDbCloneCensorWeightData()]).
+#' @param transform      How the records give the value of a day: `"everSinceIndex"` (all domains),
+#'                       `"withinLast"` (all domains), `"current"` (`"visit"`, `"drug"`, `"device"`),
+#'                       `"lastValue"` or `"lastValueInRange"` (`"measurement"`, `"observation"`). See
+#'                       details.
+#' @param windowDays     For `"withinLast"` (required there, and only there): the length of the window in
+#'                       days.
+#' @param valueRange     For the domains `"measurement"` and `"observation"`: `c(min, max)`, the closed
+#'                       range of `value_as_number` (`-Inf` or `Inf` for a one-sided range). Required for
+#'                       `"lastValueInRange"`, not allowed for `"lastValue"`; with the other transforms it
+#'                       selects the records.
+#' @param unitConceptIds For the domains `"measurement"` and `"observation"`: use only the records with
+#'                       these unit concept IDs (`unit_concept_id`). Empty for all units.
+#' @param lookbackDays   For the last-value transforms (only): the values of days `-lookbackDays` and
+#'                       later are used, so a value recorded shortly before the index date counts from
+#'                       day 0. By default 30 for these transforms and `NULL` for the others.
+#'
+#' @return
+#' An object of type `TimeVaryingCovariate`.
+#'
+#' @examples
+#' heartFailure <- createTimeVaryingCovariate(1, "Heart failure", domain = "condition", conceptIds = 316139)
+#' inpatient <- createTimeVaryingCovariate(2, "Inpatient stay",
+#'   domain = "visit", conceptIds = c(9201, 262),
+#'   transform = "current"
+#' )
+#' heartRate <- createTimeVaryingCovariate(3, "Last heart rate 100 or more",
+#'   domain = "measurement", conceptIds = 3027018,
+#'   transform = "lastValueInRange", valueRange = c(100, Inf)
+#' )
+#'
+#' @export
+createTimeVaryingCovariate <- function(id,
+                                       covariateName,
+                                       domain,
+                                       conceptIds = c(),
+                                       addDescendants = TRUE,
+                                       cohortId = NULL,
+                                       transform = "everSinceIndex",
+                                       windowDays = NULL,
+                                       valueRange = NULL,
+                                       unitConceptIds = c(),
+                                       lookbackDays = if (transform %in% c("lastValue", "lastValueInRange")) 30 else NULL) {
+  args <- list()
+  for (name in names(formals())) {
+    args[[name]] <- get(name)
+  }
+  return(TimeVaryingCovariate$new(typedList = args))
+}
+
+TimeVaryingCovariate <- R6Class(
+  "TimeVaryingCovariate",
+  inherit = AbstractSerializableSettings,
+  public = list(
+    id = NULL,
+    covariateName = NULL,
+    domain = NULL,
+    conceptIds = NULL,
+    addDescendants = NULL,
+    cohortId = NULL,
+    transform = NULL,
+    windowDays = NULL,
+    valueRange = NULL,
+    unitConceptIds = NULL,
+    lookbackDays = NULL,
+    validate = function() {
+      errorMessages <- checkmate::makeAssertCollection()
+      checkmate::assertInt(self$id, lower = 1, upper = 999999, add = errorMessages)
+      checkmate::assertString(self$covariateName, add = errorMessages)
+      checkmate::assertChoice(self$domain, .timeVaryingDomains, add = errorMessages)
+      checkmate::assertIntegerish(self$conceptIds, any.missing = FALSE, null.ok = TRUE, add = errorMessages)
+      checkmate::assertFlag(self$addDescendants, add = errorMessages)
+      .assertCovariateId(self$cohortId, len = 1, null.ok = TRUE, add = errorMessages)
+      checkmate::assertChoice(self$transform, .timeVaryingTransforms, add = errorMessages)
+      checkmate::assertInt(self$windowDays, lower = 1, null.ok = TRUE, add = errorMessages)
+      checkmate::assertNumeric(self$valueRange, len = 2, any.missing = FALSE, sorted = TRUE, null.ok = TRUE, add = errorMessages)
+      checkmate::assertIntegerish(self$unitConceptIds, any.missing = FALSE, null.ok = TRUE, add = errorMessages)
+      checkmate::assertInt(self$lookbackDays, lower = 0, null.ok = TRUE, add = errorMessages)
+      checkmate::reportAssertions(collection = errorMessages)
+      label <- sprintf("Time-varying covariate %d (%s)", as.integer(self$id), self$covariateName)
+      if (self$transform == "current" && !self$domain %in% .currentDomains) {
+        stop(sprintf("%s: transform \"current\" is only for the domains %s, whose end dates are known when a record starts, not for domain \"%s\"", label, paste(sprintf("\"%s\"", .currentDomains), collapse = ", "), self$domain))
+      }
+      if (self$transform %in% .lastValueTransforms && !self$domain %in% .valueDomains) {
+        stop(sprintf("%s: transform \"%s\" is only for the domains \"measurement\" and \"observation\", not for domain \"%s\"", label, self$transform, self$domain))
+      }
+      if (self$domain == "cohort") {
+        if (is.null(self$cohortId)) {
+          stop(sprintf("%s: domain \"cohort\" needs a cohortId", label))
+        }
+        if (length(self$conceptIds) > 0) {
+          stop(sprintf("%s: domain \"cohort\" takes a cohortId, not conceptIds", label))
+        }
+      } else {
+        if (length(self$conceptIds) == 0) {
+          stop(sprintf("%s: conceptIds is required for domain \"%s\"", label, self$domain))
+        }
+        if (!is.null(self$cohortId)) {
+          stop(sprintf("%s: cohortId is only for domain \"cohort\"", label))
+        }
+      }
+      if (self$transform == "withinLast" && is.null(self$windowDays)) {
+        stop(sprintf("%s: transform \"withinLast\" needs windowDays", label))
+      }
+      if (self$transform != "withinLast" && !is.null(self$windowDays)) {
+        stop(sprintf("%s: windowDays is only for transform \"withinLast\"", label))
+      }
+      if (!self$domain %in% .valueDomains && (!is.null(self$valueRange) || length(self$unitConceptIds) > 0)) {
+        stop(sprintf("%s: valueRange and unitConceptIds are only for the domains \"measurement\" and \"observation\"", label))
+      }
+      if (self$transform == "lastValueInRange" && is.null(self$valueRange)) {
+        stop(sprintf("%s: transform \"lastValueInRange\" needs valueRange", label))
+      }
+      if (self$transform == "lastValue" && !is.null(self$valueRange)) {
+        stop(sprintf("%s: valueRange is not allowed with transform \"lastValue\" (use \"lastValueInRange\")", label))
+      }
+      if (self$transform %in% .lastValueTransforms && is.null(self$lookbackDays)) {
+        stop(sprintf("%s: transform \"%s\" needs lookbackDays", label, self$transform))
+      }
+      if (!self$transform %in% .lastValueTransforms && !is.null(self$lookbackDays)) {
+        stop(sprintf("%s: lookbackDays is only for the transforms \"lastValue\" and \"lastValueInRange\"", label))
+      }
+    }
+  )
+)
+
+#' Create settings for time-varying covariates
+#'
+#' @details
+#' Time-varying covariates are covariates of the censoring models whose values change after the index
+#' date. They are extracted with the data (`timeVaryingCovariateSettings` of
+#' [createGetDbCloneCensorWeightDataArgs()]) and used by the censoring models with
+#' `useTimeVaryingCovariates = TRUE` in [createFitCensoringModelsArgs()]. There are two sources, which can
+#' be combined (at least one is needed):
+#'
+#' - `covariates`: a short list of chosen covariates, each a concept set or a cohort with a transform
+#'   (see [createTimeVaryingCovariate()]). Their covariate IDs are `id * 1000 + analysisId`.
+#' - `temporalCovariateSettings`: FeatureExtraction temporal-sequence covariates, created with
+#'   [FeatureExtraction::createTemporalSequenceCovariateSettings()] with `timePart = "day"`,
+#'   `sequenceStartDay = 0` and `sequenceEndDay = endDay`. Their binary analyses become
+#'   `"everSinceIndex"` covariates, and their value analyses (such as `useMeasurementValue`) `"lastValue"`
+#'   covariates (FeatureExtraction keeps the smallest value of a day). FeatureExtraction returns one row per
+#'   person, concept and day, so restrict them to chosen concepts with `includedCovariateConceptIds` or
+#'   `includedCovariateIds` (required unless `allowUnrestrictedTemporalCovariates = TRUE`), and prefer era
+#'   starts (`useConditionEraStart`, `useDrugEraStart`) for "ever" covariates. Their covariate IDs are
+#'   FeatureExtraction's with the analysis ID raised by 50 (`conceptId * 1000 + analysisId + 50`), so they
+#'   differ from the baseline covariates of the same concepts. `timeInterval = 1` keeps the exact day of
+#'   each record. With a larger `timeInterval`, FeatureExtraction groups the days into bins of that many
+#'   days, and a record counts from the last day of its bin (plus the lag), so up to `timeInterval - 1`
+#'   days late. Plain temporal settings ([FeatureExtraction::createTemporalCovariateSettings()]) are not
+#'   supported.
+#'
+#' **Lag.** The value of a covariate on day `d` is its state on day `d - lagDays`. A record of day `k` can
+#' follow the treatment decision of day `k` (the visit that prescribes the drug), so by default (`lagDays
+#' = 1`) it acts from day `k + 1`. `lagDays = 0` is allowed, and [fitCensoringModels()] warns.
+#'
+#' **Horizon.** The values are extracted up to day `endDay`, so one extraction serves every analysis. No
+#' record after day `endDay - lagDays` is used, whatever the transform, so onsets and new values after
+#' `endDay` are missed. Beyond it, `"everSinceIndex"` and the last-value covariates keep their value of
+#' day `endDay`, while `"withinLast"` and `"current"` covariates are 0. [fitCensoringModels()] warns (once
+#' per call) when a model that uses time-varying covariates has a horizon longer than `endDay`, whatever
+#' their transforms, naming the covariates that are 0 after `endDay` and those that keep their value of
+#' day `endDay`, whose later onsets or values are not seen.
+#'
+#' A warning is given when a `"lastValue"` covariate (which codes "not measured" as 0) has no
+#' `"everSinceIndex"` covariate of the same domain and concepts in the list, and when the FeatureExtraction
+#' settings use a value analysis without its binary analysis (for example `useMeasurementValue` without
+#' `useMeasurement`).
+#'
+#' @param covariates                          A list of objects of type `TimeVaryingCovariate` as
+#'                                            created using [createTimeVaryingCovariate()], or one
+#'                                            such object.
+#' @param temporalCovariateSettings           An object of type `covariateSettings` as created using
+#'                                            [FeatureExtraction::createTemporalSequenceCovariateSettings()],
+#'                                            a list of such objects, or `NULL`. See details.
+#' @param endDay                              The last day (since index) for which the values are
+#'                                            extracted. See details.
+#' @param lagDays                             The lag in days: the value of day `d` is the state on day
+#'                                            `d - lagDays`. See details.
+#' @param analysisId                          The analysis ID (1 to 999) of the covariates of
+#'                                            `covariates`, part of their covariate IDs.
+#' @param allowUnrestrictedTemporalCovariates Allow `temporalCovariateSettings` without
+#'                                            `includedCovariateConceptIds` or `includedCovariateIds`?
+#'                                            Their data can then be large.
+#'
+#' @return
+#' An object of type `TimeVaryingCovariateSettings`.
+#'
+#' @examples
+#' settings <- createTimeVaryingCovariateSettings(
+#'   covariates = list(
+#'     createTimeVaryingCovariate(1, "Heart failure", domain = "condition", conceptIds = 316139),
+#'     createTimeVaryingCovariate(2, "Furosemide in the last 7 days",
+#'       domain = "drug", conceptIds = 956874,
+#'       transform = "withinLast", windowDays = 7
+#'     )
+#'   ),
+#'   endDay = 90
+#' )
+#' feSettings <- createTimeVaryingCovariateSettings(
+#'   temporalCovariateSettings = FeatureExtraction::createTemporalSequenceCovariateSettings(
+#'     useConditionEraStart = TRUE,
+#'     timePart = "day",
+#'     timeInterval = 1,
+#'     sequenceStartDay = 0,
+#'     sequenceEndDay = 90,
+#'     includedCovariateConceptIds = 316139,
+#'     addDescendantsToInclude = TRUE
+#'   ),
+#'   endDay = 90
+#' )
+#'
+#' @export
+createTimeVaryingCovariateSettings <- function(covariates = list(),
+                                               temporalCovariateSettings = NULL,
+                                               endDay = 365,
+                                               lagDays = 1,
+                                               analysisId = 950,
+                                               allowUnrestrictedTemporalCovariates = FALSE) {
+  if (inherits(covariates, "TimeVaryingCovariate")) {
+    covariates <- list(covariates)
+  }
+  args <- list()
+  for (name in names(formals())) {
+    args[[name]] <- get(name)
+  }
+  settings <- TimeVaryingCovariateSettings$new(typedList = args)
+  # Warned here, when the settings are made, rather than in validate(), which also runs each time saved
+  # specifications are loaded:
+  for (covariate in settings$covariates) {
+    if (covariate$transform == "lastValue") {
+      hasIndicator <- any(vapply(settings$covariates, function(other) {
+        other$transform == "everSinceIndex" && other$domain == covariate$domain && setequal(other$conceptIds, covariate$conceptIds)
+      }, logical(1)))
+      if (!hasIndicator) {
+        warning(sprintf(
+          "Time-varying covariate %d (%s) codes \"not measured\" as 0 (transform \"lastValue\"), and the list has no \"everSinceIndex\" covariate of the same domain and concepts to tell it from a measured 0",
+          as.integer(covariate$id), covariate$covariateName
+        ), call. = FALSE)
+      }
+    }
+  }
+  temporalSettingsList <- if (inherits(settings$temporalCovariateSettings, "covariateSettings")) list(settings$temporalCovariateSettings) else settings$temporalCovariateSettings
+  for (temporalSettings in temporalSettingsList) {
+    valueAnalyses <- Filter(function(name) isTRUE(temporalSettings[[name]]), grep("Value$", names(temporalSettings), value = TRUE))
+    for (valueAnalysis in valueAnalyses) {
+      binaryAnalysis <- sub("Value$", "", valueAnalysis)
+      if (!isTRUE(temporalSettings[[binaryAnalysis]])) {
+        warning(sprintf(
+          "temporalCovariateSettings use %s without %s: \"not measured\" is coded 0, and no covariate tells it from a measured 0",
+          valueAnalysis, binaryAnalysis
+        ), call. = FALSE)
+      }
+    }
+  }
+  return(settings)
+}
+
+TimeVaryingCovariateSettings <- R6Class(
+  "TimeVaryingCovariateSettings",
+  inherit = AbstractSerializableSettings,
+  public = list(
+    covariates = NULL,
+    temporalCovariateSettings = NULL,
+    endDay = NULL,
+    lagDays = NULL,
+    analysisId = NULL,
+    allowUnrestrictedTemporalCovariates = NULL,
+    validate = function() {
+      errorMessages <- checkmate::makeAssertCollection()
+      checkmate::assertList(self$covariates, null.ok = TRUE, add = errorMessages)
+      for (i in seq_along(self$covariates)) {
+        checkmate::assertR6(self$covariates[[i]], "TimeVaryingCovariate", .var.name = sprintf("covariates[[%d]]", i), add = errorMessages)
+      }
+      checkmate::assertList(self$temporalCovariateSettings, null.ok = TRUE, add = errorMessages)
+      checkmate::assertInt(self$endDay, lower = 1, add = errorMessages)
+      checkmate::assertInt(self$lagDays, lower = 0, add = errorMessages)
+      checkmate::assertInt(self$analysisId, lower = 1, upper = 999, add = errorMessages)
+      checkmate::assertFlag(self$allowUnrestrictedTemporalCovariates, add = errorMessages)
+      checkmate::reportAssertions(collection = errorMessages)
+      if (length(self$covariates) == 0 && length(self$temporalCovariateSettings) == 0) {
+        stop("Time-varying covariate settings need at least one source: covariates or temporalCovariateSettings")
+      }
+      ids <- vapply(self$covariates, function(covariate) as.numeric(covariate$id), numeric(1))
+      if (anyDuplicated(ids)) {
+        stop(sprintf("The ids of the time-varying covariates must be unique: %s is repeated", paste(unique(ids[duplicated(ids)]), collapse = ", ")))
+      }
+      temporalSettingsList <- if (inherits(self$temporalCovariateSettings, "covariateSettings")) list(self$temporalCovariateSettings) else self$temporalCovariateSettings
+      for (temporalSettings in temporalSettingsList) {
+        if (!inherits(temporalSettings, "covariateSettings") || !isTRUE(temporalSettings$temporalSequence)) {
+          stop("temporalCovariateSettings must be created with FeatureExtraction::createTemporalSequenceCovariateSettings(): other (for example plain temporal) settings are not supported")
+        }
+        if (!identical(tolower(temporalSettings$timePart), "day") || !checkmate::testInt(temporalSettings$timeInterval, lower = 1)) {
+          stop("temporalCovariateSettings must use timePart = \"day\" and a whole timeInterval of 1 or more days")
+        }
+        if (!identical(as.numeric(temporalSettings$sequenceStartDay), 0) || !identical(as.numeric(temporalSettings$sequenceEndDay), as.numeric(self$endDay))) {
+          stop(sprintf("temporalCovariateSettings must use sequenceStartDay = 0 and sequenceEndDay = endDay (%d)", as.integer(self$endDay)))
+        }
+        if (!self$allowUnrestrictedTemporalCovariates &&
+          length(temporalSettings$includedCovariateConceptIds) == 0 && length(temporalSettings$includedCovariateIds) == 0) {
+          stop("temporalCovariateSettings must be restricted to chosen concepts or covariates (includedCovariateConceptIds or includedCovariateIds): unrestricted, they hold one row per person, concept and day. Set allowUnrestrictedTemporalCovariates = TRUE to allow it")
+        }
+      }
+    },
+    toList = function() {
+      asList <- super$toList()
+      if (!is.null(self$temporalCovariateSettings)) {
+        asList$temporalCovariateSettings <- CohortMethod::.convertAttrToMember(self$temporalCovariateSettings)
+      }
+      return(asList)
+    },
+    fromList = function(list, requireTyping) {
+      super$fromList(list)
+      if (requireTyping) {
+        for (i in seq_along(self$covariates)) {
+          self$covariates[[i]] <- TimeVaryingCovariate$new(untypedList = self$covariates[[i]])
+        }
+        if (!is.null(self$temporalCovariateSettings)) {
+          self$temporalCovariateSettings <- CohortMethod::.convertEmptyListToLogical(CohortMethod::.convertMemberToAttr(list$temporalCovariateSettings))
+        }
       }
     }
   )
@@ -631,6 +1050,56 @@ TimeBasis <- R6Class(
 #' `graceRegime` existed load with `"day0"` (`"none"` for the Cox model), `"hazard"`, `"binary"` and
 #' `"binaryAtG"`.
 #'
+#' **Time-varying covariates.** With `useTimeVaryingCovariates = TRUE`, the censoring models also use the
+#' time-varying covariates of the data (`timeVaryingCovariateSettings` in
+#' [createGetDbCloneCensorWeightDataArgs()]): the model of the decision of day `k` uses their values
+#' `L(k)` on that day, as main effects (`covariateTimeInteraction` acts on the baseline covariates only).
+#' The models assume that initiation depends on the history of the covariates only through these values,
+#' which encode history through the transforms of [createTimeVaryingCovariate()]. Which models use them:
+#'
+#' - The initiation hazard models (pooled logistic, both engines) use `L(k)` on every day of their risk
+#'   set, so the weights of `"neverInitiate"` strategies, and those of `"notInitiateWithin"` strategies
+#'   with `postGraceModel = "hazard"`, adjust for them.
+#' - With `graceRegime = "naturalGrace"`, the binary model at `G` uses `L(G)`, so the weights of
+#'   `"initiateWithin"` strategies after `G` adjust for them.
+#' - The binary models at `G` under `graceRegime = "binaryAtG"`, and that of `postGraceModel = "binary"`,
+#'   keep the baseline covariates: `L` would change the definition of that regime. The weights after `G` of
+#'   their strategies are then not adjusted for the time-varying covariates, and [fitCensoringModels()]
+#'   warns.
+#' - The numerator models of the stabilized weights do not use them.
+#'
+#' Not available in this version (an error): the Cox model (`hazardModelType = "cox"`) for a strategy
+#' whose weights use the initiation hazard model; `initiateWithinModel = "hazard"` with `graceRegime =
+#' "binaryAtG"` for an `"initiateWithin"` strategy, whose weights after `G` would need the covariates after
+#' a person's start; and `varianceEstimator = "stackedSandwich"` in [createFitOutcomeModelArgs()].
+#' `useCovariates` governs the baseline covariates only; `includeCovariateIds` and `excludeCovariateIds`
+#' apply to the baseline and time-varying covariates alike. The covariates of
+#' [createTimeVaryingCovariate()] are not penalized by `prior` unless
+#' `penalizeCustomTimeVaryingCovariates = TRUE`; the FeatureExtraction ones are, like the baseline
+#' covariates.
+#'
+#' Time-varying covariates change the assumption of the weights (confounders may change after day 0 if
+#' they are recorded), not the estimand. Censoring at the end of observation, and by death with
+#' `competingEvents = "none"`, is still not weighted, so it stays informative when it depends on the
+#' time-varying covariates.
+#'
+#' A pooled logistic model with time-varying covariates holds more data: `"plr"` splits each person into
+#' pieces on which the covariates are constant, and `"lr"` adds their values to its rows. The fit budget
+#' keeps a fit's data within `maxPieceInflation` times what the same fit without them holds at
+#' `maxCohortSizeForFitting` persons (there is no budget with `maxPieceInflation = Inf` or
+#' `maxCohortSizeForFitting = 0`): when a fit would exceed it, `pieceInflationAction = "reduceSample"`
+#' fits on a smaller uniform sample of persons (with a message), and `"stop"` stops. Each engine counts its
+#' own data (one row per person or piece for `"plr"`, one per person and interval for `"lr"`), so under
+#' the budget the two engines can fit different samples. With `pieceStorage = "parentRows"` (the default),
+#' `"plr"` stores each person's baseline covariates once rather than on every piece (Cyclops parent rows).
+#' The budget's definition and default are the same either way: it counts the values a fit holds, so with
+#' parent rows (baseline values once per person) it rarely acts.
+#'
+#' Settings saved before these four arguments existed load with time-varying covariates off, and settings
+#' saved with them on before `pieceStorage` existed load with `pieceStorage = "copied"`, the storage they
+#' were fit with. When off, the five are stored as `NULL`, so the settings of analyses without
+#' time-varying covariates are unchanged.
+#'
 #' @param hazardModelType          The hazard model: `"logistic"` (pooled logistic, the default) or
 #'                                 `"cox"` (see details for its ties caveat).
 #' @param timeBasis                An object of type `TimeBasis` as created using
@@ -708,6 +1177,27 @@ TimeBasis <- R6Class(
 #'                                 Cyclops' `"gap"` criterion under its default `algorithm = "auto"`. Cox models
 #'                                 are not affected. No `tolerance` is set, since under `"super"` a logistic
 #'                                 fit ignores (and warns about) a tolerance given without a `convergenceType`.
+#' @param useTimeVaryingCovariates Use the time-varying covariates of the data in the censoring models?
+#'                                 See details. The next four arguments apply only when it is `TRUE`.
+#' @param penalizeCustomTimeVaryingCovariates Penalize the covariates of
+#'                                 [createTimeVaryingCovariate()] by `prior`? By default they are not
+#'                                 penalized.
+#' @param maxPieceInflation        The fit budget of the models with time-varying covariates, as a
+#'                                 multiple (1 or more) of the data the same fit without them holds at
+#'                                 `maxCohortSizeForFitting` persons; `Inf` for no budget. There is no
+#'                                 budget either with `maxCohortSizeForFitting = 0`. See details.
+#' @param pieceInflationAction     What to do when a fit would exceed the budget: `"reduceSample"` (fit
+#'                                 on a uniform sample of fewer persons, drawn with the seed of
+#'                                 `control`) or `"stop"`.
+#' @param pieceStorage             How the `"plr"` engine stores a person's baseline covariates when
+#'                                 time-varying covariates split the person into pieces: `"parentRows"`
+#'                                 (once per person; needs a Cyclops whose
+#'                                 [Cyclops::convertToCyclopsData()] has `parentCovariates`, otherwise
+#'                                 the fit copies them, with a message once per session) or `"copied"`
+#'                                 (on every piece, so the fit holds more values and the fit budget may
+#'                                 reduce its sample). Both give the same model on the same persons.
+#'                                 `"lr"` ignores it. The model's `timeVarying$diagnostics$pieceStorage`
+#'                                 says which was used.
 #'
 #' @return
 #' An object of type `FitCensoringModelsArgs`.
@@ -717,6 +1207,7 @@ TimeBasis <- R6Class(
 #' args <- createFitCensoringModelsArgs(covariateTimeInteraction = "none", postGraceModel = "binary")
 #' args <- createFitCensoringModelsArgs(initiateWithinModel = "hazard")
 #' args <- createFitCensoringModelsArgs(graceRegime = "naturalGrace")
+#' args <- createFitCensoringModelsArgs(graceRegime = "naturalGrace", useTimeVaryingCovariates = TRUE)
 #'
 #' @export
 createFitCensoringModelsArgs <- function(hazardModelType = "logistic",
@@ -742,13 +1233,22 @@ createFitCensoringModelsArgs <- function(hazardModelType = "logistic",
                                                                           resetCoefficients = FALSE,
                                                                           fitter = "super",
                                                                           cvRepetitions = 3,
-                                                                          startingVariance = 0.01)) {
+                                                                          startingVariance = 0.01),
+                                         useTimeVaryingCovariates = FALSE,
+                                         penalizeCustomTimeVaryingCovariates = FALSE,
+                                         maxPieceInflation = 1.5,
+                                         pieceInflationAction = "reduceSample",
+                                         pieceStorage = "parentRows") {
   args <- list()
   for (name in names(formals())) {
     args[[name]] <- get(name)
   }
   return(FitCensoringModelsArgs$new(typedList = args))
 }
+
+# The fields of FitCensoringModelsArgs that are NULL, and left out of toList(), when
+# useTimeVaryingCovariates is off:
+.timeVaryingFitFields <- c("useTimeVaryingCovariates", "penalizeCustomTimeVaryingCovariates", "maxPieceInflation", "pieceInflationAction", "pieceStorage")
 
 FitCensoringModelsArgs <- R6Class(
   "FitCensoringModelsArgs",
@@ -771,6 +1271,14 @@ FitCensoringModelsArgs <- R6Class(
     stopOnError = NULL,
     prior = NULL,
     control = NULL,
+    # NULL when useTimeVaryingCovariates is off (.timeVaryingFitFields), so that the settings, their JSON
+    # and the fit keys of analyses without time-varying covariates are those of earlier versions:
+    useTimeVaryingCovariates = NULL,
+    penalizeCustomTimeVaryingCovariates = NULL,
+    maxPieceInflation = NULL,
+    pieceInflationAction = NULL,
+    # Settings saved before this field existed load with the storage they were fit with:
+    pieceStorage = "copied",
     validate = function() {
       errorMessages <- checkmate::makeAssertCollection()
       checkmate::assertChoice(self$hazardModelType, c("cox", "logistic"), add = errorMessages)
@@ -793,7 +1301,23 @@ FitCensoringModelsArgs <- R6Class(
       checkmate::assertFlag(self$stopOnError, add = errorMessages)
       checkmate::assertClass(self$prior, "cyclopsPrior", add = errorMessages)
       checkmate::assertClass(self$control, "cyclopsControl", add = errorMessages)
+      checkmate::assertFlag(self$useTimeVaryingCovariates, null.ok = TRUE, add = errorMessages)
+      if (isTRUE(self$useTimeVaryingCovariates)) {
+        checkmate::assertFlag(self$penalizeCustomTimeVaryingCovariates, add = errorMessages)
+        checkmate::assertNumber(self$maxPieceInflation, lower = 1, add = errorMessages)
+        checkmate::assertChoice(self$pieceInflationAction, c("reduceSample", "stop"), add = errorMessages)
+        checkmate::assertChoice(self$pieceStorage, c("parentRows", "copied"), add = errorMessages)
+      }
       checkmate::reportAssertions(collection = errorMessages)
+    },
+    toList = function() {
+      asList <- super$toList()
+      for (name in .timeVaryingFitFields) {
+        if (is.null(self[[name]])) {
+          asList[[name]] <- NULL
+        }
+      }
+      return(asList)
     },
     fromList = function(list, requireTyping) {
       super$fromList(list)
@@ -805,6 +1329,16 @@ FitCensoringModelsArgs <- R6Class(
         self$timeBasis <- TimeBasis$new(untypedList = self$timeBasis)
         class(self$control) <- "cyclopsControl"
         class(self$prior) <- "cyclopsPrior"
+      }
+      # Off is stored as NULL, whichever way the settings were made (an invalid value is left for
+      # validate()):
+      if (is.null(self$useTimeVaryingCovariates) || isFALSE(self$useTimeVaryingCovariates)) {
+        for (name in .timeVaryingFitFields) {
+          self[[name]] <- NULL
+        }
+      } else if (requireTyping && is.character(self$maxPieceInflation)) {
+        # JSON holds Inf as the string "Inf":
+        self$maxPieceInflation <- as.numeric(self$maxPieceInflation)
       }
     }
   )
@@ -1428,6 +1962,15 @@ CcwAnalysis <- R6Class(
       if (self$fitOutcomeModelArgs$varianceEstimator == "stackedSandwich" && self$fitCensoringModelsArgs$hazardModelType == "cox") {
         stop("varianceEstimator = \"stackedSandwich\" does not yet support the Cox censoring model: use hazardModelType = \"logistic\"")
       }
+      if (isTRUE(self$fitCensoringModelsArgs$useTimeVaryingCovariates)) {
+        if (is.null(self$getDbCloneCensorWeightDataArgs$timeVaryingCovariateSettings)) {
+          stop("useTimeVaryingCovariates = TRUE needs time-varying covariates in the data: set timeVaryingCovariateSettings in createGetDbCloneCensorWeightDataArgs()")
+        }
+        if (self$fitOutcomeModelArgs$varianceEstimator == "stackedSandwich") {
+          stop("varianceEstimator = \"stackedSandwich\" does not yet support time-varying covariates (useTimeVaryingCovariates = TRUE): use varianceEstimator = \"bootstrap\"")
+        }
+        .checkTimeVaryingStrategies(self$createClonesArgs$strategies, self$fitCensoringModelsArgs)
+      }
     },
     fromList = function(list, requireTyping) {
       super$fromList(list)
@@ -1451,6 +1994,30 @@ CcwAnalysis <- R6Class(
     }
   )
 )
+
+# Stops when, with useTimeVaryingCovariates = TRUE, a strategy's weights need a censoring model that
+# cannot use time-varying covariates in this version: the Cox initiation hazard model, used by every
+# strategy except an initiateWithin(0, G) strategy with initiateWithinModel = "binary"; and the hazard
+# model of an initiateWithin strategy under graceRegime = "binaryAtG", whose 1 - S(G) of a person who
+# started before G would carry the covariates of the start day forward. `strategies` are
+# TreatmentStrategy objects or their lists.
+.checkTimeVaryingStrategies <- function(strategies, fitCensoringModelsArgs) {
+  for (strategy in strategies) {
+    usesHazardModel <- strategy$type != "initiateWithin" || strategy$graceStart > 0 || fitCensoringModelsArgs$initiateWithinModel == "hazard"
+    if (usesHazardModel && fitCensoringModelsArgs$hazardModelType == "cox") {
+      stop(sprintf(
+        "The Cox initiation hazard model (hazardModelType = \"cox\") does not support time-varying covariates in this version, and the weights of strategy '%s' use it: use hazardModelType = \"logistic\"",
+        strategy$label
+      ))
+    }
+    if (strategy$type == "initiateWithin" && fitCensoringModelsArgs$initiateWithinModel == "hazard" && fitCensoringModelsArgs$graceRegime == "binaryAtG") {
+      stop(sprintf(
+        "initiateWithinModel = \"hazard\" with graceRegime = \"binaryAtG\" does not support time-varying covariates: the weights of strategy '%s' after the grace period would need the covariates after a person's start. Use initiateWithinModel = \"binary\" or graceRegime = \"naturalGrace\"",
+        strategy$label
+      ))
+    }
+  }
+}
 
 #' Create target-treatment-outcomes combinations
 #'

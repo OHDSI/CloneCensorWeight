@@ -373,3 +373,58 @@ extractionCovariateSettings <- function() {
     useDemographicsAgeGroup = TRUE
   ))
 }
+
+# Hand-made records for the time-varying covariate tests, with days relative to the index date of the
+# person of `role`: "A", followed for years, and "B", whose observation ends on the index date (so the
+# record of day 1 is after the end of observation). Measurement 3027018, drug 956874, visit 9203 and
+# condition 4329847 have no other records in Eunomia; viral sinusitis (40481087) has some, of other
+# persons or outside days 0..60.
+extractionTimeVaryingRecords <- list(
+  condition = data.frame(
+    role = c("A", "A", "A", "A", "A", "B"),
+    conceptId = c(40481087, 40481087, 40481087, 4329847, 4329847, 40481087),
+    day = c(-5, 3, 10, -3, 2, 1)
+  ),
+  drug = data.frame(role = "A", conceptId = 956874, day = c(5, 10), endDay = c(7, 12)),
+  visit = data.frame(role = "A", conceptId = 9203, day = -1, endDay = 2),
+  measurement = data.frame(
+    role = "A",
+    conceptId = 3027018,
+    day = c(-40, -10, 2, 5, 5, 9),
+    value = c(90, 100, 150, 130, 140, 120)
+  )
+)
+
+# Inserts the records of extractionTimeVaryingRecords. `persons` has columns role, personId and indexDate.
+insertTimeVaryingRecords <- function(connection, persons) {
+  records <- extractionTimeVaryingRecords
+  sqlDate <- function(role, day) {
+    sprintf("CAST('%s' AS DATE)", format(persons$indexDate[match(role, persons$role)] + day, "%Y%m%d"))
+  }
+  personId <- function(role) persons$personId[match(role, persons$role)]
+  id <- function(x) 990000000 + seq_len(nrow(x))
+  sql <- c(
+    sprintf(
+      "INSERT INTO main.condition_occurrence (condition_occurrence_id, person_id, condition_concept_id, condition_start_date, condition_type_concept_id) VALUES (%.0f, %.0f, %.0f, %s, 32020);",
+      id(records$condition), personId(records$condition$role), records$condition$conceptId, sqlDate(records$condition$role, records$condition$day)
+    ),
+    sprintf(
+      "INSERT INTO main.drug_exposure (drug_exposure_id, person_id, drug_concept_id, drug_exposure_start_date, drug_exposure_end_date, drug_type_concept_id) VALUES (%.0f, %.0f, %.0f, %s, %s, 38000177);",
+      id(records$drug), personId(records$drug$role), records$drug$conceptId, sqlDate(records$drug$role, records$drug$day), sqlDate(records$drug$role, records$drug$endDay)
+    ),
+    sprintf(
+      "INSERT INTO main.visit_occurrence (visit_occurrence_id, person_id, visit_concept_id, visit_start_date, visit_end_date, visit_type_concept_id) VALUES (%.0f, %.0f, %.0f, %s, %s, 44818517);",
+      id(records$visit), personId(records$visit$role), records$visit$conceptId, sqlDate(records$visit$role, records$visit$day), sqlDate(records$visit$role, records$visit$endDay)
+    ),
+    sprintf(
+      "INSERT INTO main.measurement (measurement_id, person_id, measurement_concept_id, measurement_date, measurement_type_concept_id, value_as_number, unit_concept_id) VALUES (%.0f, %.0f, %.0f, %s, 5001, %.1f, 8876);",
+      id(records$measurement), personId(records$measurement$role), records$measurement$conceptId, sqlDate(records$measurement$role, records$measurement$day), records$measurement$value
+    )
+  )
+  DatabaseConnector::renderTranslateExecuteSql(
+    connection = connection,
+    sql = paste(sql, collapse = "\n"),
+    progressBar = FALSE,
+    reportOverallTime = FALSE
+  )
+}

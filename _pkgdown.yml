@@ -69,6 +69,7 @@ reference:
       - computeCensoringModelCalibration
       - computeGracePeriodSelection
       - computePositivity
+      - computeTimeVaryingBalance
       - computeWeightSummary
       - computeCcwSensitivity
       - computeCcwDiagnostics
@@ -119,6 +120,8 @@ reference:
     contents:
       - createArmDefinition
       - createGetDbCloneCensorWeightDataArgs
+      - createTimeVaryingCovariateSettings
+      - createTimeVaryingCovariate
       - createCreateStudyPopulationArgs
       - createCreateClonesAndCensorArgs
       - createCreateCensoringWeightsArgs

@@ -74,7 +74,8 @@ analysis whose settings for that stage (and the stages before it) are the same:
 \code{getDbCloneCensorWeightDataArgs} and target, treatment and comparator treatment cohort, with all
 outcomes of the combinations that use it. The \code{excludedCovariateConceptIds} and
 \code{includedCovariateConceptIds} of the target-treatment-outcomes are added to the covariate
-settings.
+settings, and their \code{excludedCovariateConceptIds} to the FeatureExtraction settings of the
+time-varying covariates (\code{temporalCovariateSettings} of \code{\link[=createTimeVaryingCovariateSettings]{createTimeVaryingCovariateSettings()}}).
 \item \strong{Study populations} (\verb{StudyPop_l<l>_s<s>_..._o<o>.rds}): \code{\link[=createStudyPopulation]{createStudyPopulation()}} per data,
 study population settings and outcome, for outcomes of interest. The \code{priorOutcomeLookback},
 \code{riskWindowStart}, \code{startAnchor}, \code{riskWindowEnd} and \code{endAnchor} of an outcome (see
@@ -90,7 +91,14 @@ With \code{refitCensoringModelsForEveryOutcome = TRUE}, the models are fit on th
 outcome's study population (\verb{_o<o>}). The models of one censoring population are fit by one
 thread, and a model shared by strategies of different analyses is fit once: for example the
 binary model of an \code{initiateWithin(G)} strategy, whether the comparator is
-\code{notInitiateWithin(G)} or \code{neverInitiate}.
+\code{notInitiateWithin(G)} or \code{neverInitiate}. The diagnostics that depend only on the censoring
+models are computed once per censoring-model file and saved beside it: \code{\link[=computePositivity]{computePositivity()}}
+(\verb{Positivity_l<l>_s<s>_m<m>_..[_o<o>].rds}), which the outcome models' diagnostics use for every
+outcome, and, when the data have time-varying covariates (\code{timeVaryingCovariateSettings} of
+\code{\link[=createGetDbCloneCensorWeightDataArgs]{createGetDbCloneCensorWeightDataArgs()}}), \code{\link[=computeTimeVaryingBalance]{computeTimeVaryingBalance()}}
+(\verb{TvBalance_l<l>_s<s>_m<m>_..[_o<o>].rds}), which \code{\link[=exportToCsv]{exportToCsv()}} exports. With
+\code{refitCensoringModelsForEveryOutcome = TRUE}, the balance is computed only for the outcomes of
+interest, the only ones exported.
 \item \strong{Weights} are computed by \code{\link[=computeCensoringWeights]{computeCensoringWeights()}} when needed and not saved.
 \item \strong{Covariate balance} (\verb{Balance_l<l>_s<s>_m<m>_w<w>_b<b>_..[_o<o>].rds}):
 \code{\link[=computeCovariateBalance]{computeCovariateBalance()}} at the end of the grace periods, on the weighted clones of the
@@ -103,7 +111,8 @@ otherwise it is computed for outcomes of interest only.
 weighted clones of the outcome's study population. With censoring models shared across outcomes,
 every bootstrap replicate refits them on its own study population without an outcome, as for the
 full data. The saved \code{CcwOutcomeModel} also holds
-\code{diagnostics}: the \code{\link[=computeMdrr]{computeMdrr()}} result, \code{\link[=computePositivity]{computePositivity()}} of the censoring models, and,
+\code{diagnostics}: the \code{\link[=computeMdrr]{computeMdrr()}} result, \code{\link[=computePositivity]{computePositivity()}} of the censoring models (from
+stage 3), and,
 for outcomes of interest, \code{\link[=computeWeightSummary]{computeWeightSummary()}} of the weighted clones (whose values the
 diagnostics use for every outcome) and \code{curves}, from \code{\link[=computeCumulativeIncidence]{computeCumulativeIncidence()}} at every
 event time, every 30 days and the horizons, \code{attrition} (that of the clones) and

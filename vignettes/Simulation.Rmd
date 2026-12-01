@@ -289,6 +289,36 @@ proportional to power.
 
 ---
 
+# A time-varying confounder
+
+`simulateCloneCensorWeightData()` (the simulator of the current API, with known true risks from
+`computeTrueRisks()`) can add a time-varying confounder L with `timeVaryingConfounder`: L starts at 0
+and becomes 1 the day after its onset, whose daily probability is `onsetHazard` (on the logit scale,
+plus `onsetCoefficients` for the baseline covariates and `treatmentCoefficient` after a start). L adds
+`initiationCoefficient`, `outcomeCoefficient` and `deathCoefficient` to the daily logits of starting,
+of the outcome and of death. The data then hold L as a time-varying covariate (ID 1003), which the
+censoring models use with `useTimeVaryingCovariates = TRUE`:
+
+```{r tv-confounder, eval=FALSE}
+data <- simulateCloneCensorWeightData(
+  n = 5000, maxDays = 60, graceEnd = 7, seed = 1,
+  timeVaryingConfounder = list(
+    onsetHazard = 0.02, initiationCoefficient = -1.5, outcomeCoefficient = 1.5, treatmentCoefficient = -1
+  )
+)
+fitCensoringModelsArgs <- createFitCensoringModelsArgs(
+  graceRegime = "naturalGrace",
+  useTimeVaryingCovariates = TRUE
+)
+```
+
+With a treatment effect on the onset (`treatmentCoefficient`), the confounder is affected by earlier
+treatment, the case in which only the weights with L, not adjustment for it in the outcome model, give
+the risks under each strategy. `computeTrueRisks()` simulates the onset along each strategy's path; it
+supports `graceRegime = "naturalGrace"` only for `initiateWithin` strategies with a confounder.
+
+---
+
 # Guidance for production simulation studies
 
 | Setting | Recommendation |

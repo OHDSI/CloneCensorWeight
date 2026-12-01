@@ -450,3 +450,131 @@ test_that("computeTrueRisks checks its arguments", {
   comparator <- createTreatmentStrategy(1, "Initiate within 30 days", "initiateWithin", treatment = "comparatorTreatment", graceEnd = 30)
   expect_error(computeTrueRisks(settings, list(comparator), horizons = 10, nTruth = 10), "comparatorTreatment")
 })
+
+# Time-varying confounder (plan T8) -------------------------------------------------------------
+
+test_that("Without a time-varying confounder the data are unchanged, and one without effects adds only its tables", {
+  tables <- function(...) {
+    data <- simulateCloneCensorWeightData(n = 100, nCovariates = 2, maxDays = 30, graceEnd = 5, seed = 1, ...)
+    on.exit(close(data))
+    result <- lapply(names(data), function(table) as.data.frame(dplyr::collect(data[[table]])))
+    names(result) <- names(data)
+    result$metaData <- attr(data, "metaData")
+    return(result)
+  }
+  off <- tables()
+  expect_setequal(setdiff(names(off), "metaData"), .cloneCensorWeightDataTables)
+  expect_false("timeVaryingConfounder" %in% names(off$metaData$simulationSettings))
+  expect_null(off$metaData$timeVaryingCovariates)
+  # The onset is drawn after the other random numbers, so a confounder without effects changes nothing else:
+  on <- tables(timeVaryingConfounder = list(onsetHazard = 0.1))
+  expect_identical(on[.cloneCensorWeightDataTables], off[.cloneCensorWeightDataTables])
+  settings <- on$metaData$simulationSettings
+  expect_equal(settings$timeVaryingConfounder, list(
+    onsetHazard = 0.1, onsetCoefficients = c(0, 0), initiationCoefficient = 0, outcomeCoefficient = 0, deathCoefficient = 0,
+    treatmentCoefficient = 0
+  ))
+  settings$timeVaryingConfounder <- NULL
+  expect_identical(settings, off$metaData$simulationSettings)
+  expect_equal(on$metaData$timeVaryingCovariates, list(endDay = 30L, lagDays = 1L))
+  expect_gt(nrow(on$timeVaryingCovariates), 0)
+  expect_equal(on$timeVaryingCovariateRef$covariateId, 1003)
+  expect_equal(on$timeVaryingCovariateRef$source, "simulation")
+  expect_equal(on$timeVaryingAnalysisRef$analysisId, 3)
+})
+
+test_that("The onset and the start race each other, and the confounder's rows follow the onset days", {
+  confounder <- list(onsetHazard = 0.1, initiationCoefficient = 1, outcomeCoefficient = 1, deathCoefficient = 1, treatmentCoefficient = -1)
+  settings <- m5Settings(
+    nCovariates = 0, maxDays = 6, graceEnd = 2, initiationHazard = 0.2, outcomeHazard = 0.05, deathHazard = 0.02,
+    timeVaryingConfounder = confounder
+  )
+  # Daily cumulative hazards, -log(1 - h):
+  rate <- function(eta) -log(1 - stats::plogis(eta))
+  rA <- rate(qlogis(0.2))
+  rAWithL <- rate(qlogis(0.2) + 1)
+  rO <- rate(qlogis(0.1))
+  rOTreated <- rate(qlogis(0.1) - 1)
+  rD <- rate(qlogis(0.02))
+  rDWithL <- rate(qlogis(0.02) + 1)
+  rYTreated <- rate(qlogis(0.05) + settings$treatmentEffect)
+  rYTreatedWithL <- rate(qlogis(0.05) + settings$treatmentEffect + 1)
+  # 1: onset first (day 1), so the start is drawn after day 1 with L = 1 (day 3);
+  # 2: start first (day 0), so the onset is drawn after day 0 with the treated hazard (day 3; day 1 untreated);
+  # 3: both on day 1; 4, 5, 6: no start, onset on days 5, 6, 3.
+  initiationE <- c(2 * rA + 1.5 * rAWithL, 0.5 * rA, 1.5 * rA, 100, 100, 100)
+  onsetE <- c(1.5 * rO, rO + 2.5 * rOTreated, 1.5 * rO, 5.5 * rO, 6.5 * rO, 3.5 * rO)
+  # Death of person 1 after its onset (day 3); outcome of person 2 after the start (treated from day 3, the
+  # day after graceEnd) and after its onset (L from day 4): day 4.
+  deathE <- c(2 * rD + 1.5 * rDWithL, 100, 100, 100, 100, 100)
+  outcomeE <- c(100, 3 * rate(qlogis(0.05)) + rYTreated + 0.5 * rYTreatedWithL, 100, 100, 100, 100)
+  eta <- .linearPredictors(matrix(0, 6, 0), settings)
+  days <- .confoundedEventDays(initiationE, outcomeE, deathE, onsetE, eta, settings)
+  expect_equal(days$startDay, c(3, 0, 1, Inf, Inf, Inf))
+  expect_equal(days$onsetDay, c(1, 3, 1, 5, 6, 3))
+  expect_equal(days$deathDay, c(3, Inf, Inf, Inf, Inf, Inf))
+  expect_equal(days$outcomeDay, c(Inf, 4, Inf, Inf, Inf, Inf))
+  # Rows for onsets on or before the end of observation and before maxDays (6): not person 5 (onset on
+  # day 6) or person 6 (onset after the end of observation on day 2); person 2's onset is on its last day.
+  tables <- .simulatedTimeVaryingCovariates(days$onsetDay, daysToObsEnd = c(6, 3, 6, 6, 6, 2), maxDays = 6)
+  expect_equal(tables$timeVaryingCovariates, data.frame(rowId = 1:4, covariateId = 1003, startDay = c(2, 4, 2, 6), endDay = 6, covariateValue = 1))
+})
+
+test_that("The exact recursion with a time-varying confounder equals a hand calculation on a 2-day DGP", {
+  # Everybody starts on day 0 (G = 0, the DGP's graceEnd): the treatment acts on the outcome from day 1 and
+  # on the onset from day 1, and an onset on day k acts from day k + 1.
+  confounder <- list(initiationCoefficient = 0.5, outcomeCoefficient = 1.2, deathCoefficient = 0.8, treatmentCoefficient = -1.5)
+  settings <- list(graceEnd = 0, maxDays = 2, treatmentEffect = -0.7, timeVaryingConfounder = confounder)
+  etaOutcome <- -2
+  etaDeath <- -3
+  etaOnset <- -1.5
+  y <- function(treated, l) stats::plogis(etaOutcome - 0.7 * treated + 1.2 * l)
+  d <- function(l) stats::plogis(etaDeath + 0.8 * l)
+  o <- function(treated) stats::plogis(etaOnset - 1.5 * treated)
+  survivalDay0 <- (1 - y(0, 0)) * (1 - d(0))
+  hand <- cumsum(c(
+    y(0, 0),
+    survivalDay0 * (o(0) * y(1, 1) + (1 - o(0)) * y(1, 0)),
+    survivalDay0 * (o(0) * (1 - y(1, 1)) * (1 - d(1)) * y(1, 1) + (1 - o(0)) * (1 - y(1, 0)) * (1 - d(0)) * (o(1) * y(1, 1) + (1 - o(1)) * y(1, 0)))
+  ))
+  initiate <- createTreatmentStrategy(1, "Initiate on day 0", "initiateWithin", graceEnd = 0)
+  expect_equal(m5ConfounderCif(-1, etaOutcome, etaDeath, etaOnset, initiate, settings), hand, tolerance = 1e-12)
+
+  # A confounder without effects gives the risks of the DGP without it (natural grace period):
+  settings <- m5TinySettings("a", graceEnd = 2)
+  withConfounder <- settings
+  withConfounder$timeVaryingConfounder <- .completeTimeVaryingConfounder(list(onsetHazard = 0.2), 2)
+  for (strategy in list(
+    createTreatmentStrategy(1, "Do not initiate within 2 days", "notInitiateWithin", graceEnd = 2),
+    createTreatmentStrategy(2, "Initiate on days 1 to 2", "initiateWithin", graceStart = 1, graceEnd = 2)
+  )) {
+    expect_equal(m5ExactRisks(withConfounder, strategy), m5ExactRisks(settings, strategy, "naturalGrace"), tolerance = 1e-12)
+  }
+})
+
+test_that("computeTrueRisks with a time-varying confounder", {
+  settings <- m5TinySettings("a", graceEnd = 2)
+  confounded <- function(...) {
+    settings$timeVaryingConfounder <- list(onsetHazard = 0.15, ...)
+    return(settings)
+  }
+  strategies <- list(
+    createTreatmentStrategy(1, "Initiate within 2 days", "initiateWithin", graceEnd = 2),
+    createTreatmentStrategy(2, "Do not initiate within 2 days", "notInitiateWithin", graceEnd = 2),
+    createTreatmentStrategy(3, "Never initiate", "neverInitiate")
+  )
+  truths <- function(settings, horizons = 0:8, ...) {
+    computeTrueRisks(settings, strategies, horizons = horizons, graceRegime = "naturalGrace", nTruth = 2000, seed = 1, ...)
+  }
+  off <- truths(settings)
+  # The onset is drawn after the other random numbers, so a confounder without effects gives the same risks:
+  expect_equal(truths(confounded()), off, tolerance = 0)
+  # With the same random numbers, a confounder that raises the outcome hazard raises every risk at day 8:
+  on <- truths(confounded(outcomeCoefficient = 1.5, treatmentCoefficient = -1))
+  expect_true(all(on$risk[on$day == 8] > off$risk[off$day == 8]))
+  expect_error(computeTrueRisks(confounded(), strategies, horizons = 8, nTruth = 10), "binaryAtG")
+  # With feedback the treatment changes hazards from day 2, without it from graceEnd + 1 = 3:
+  expect_error(truths(confounded(treatmentCoefficient = -1), horizons = 3:8, riskStart = 3), "riskStart = 3")
+  expect_no_error(truths(confounded(), horizons = 3:8, riskStart = 3))
+  expect_error(simulateCloneCensorWeightData(n = 10, dgp = "b", timeVaryingConfounder = list(onsetHazard = 0.1)), "dgp")
+})

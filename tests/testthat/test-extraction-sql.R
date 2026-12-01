@@ -27,6 +27,19 @@ extractionSqlParameters <- function() {
     ))
   })
   cohortTables <- c("#ccw_cohort", "#ccw_sample")
+  # Every domain block of the custom time-varying covariates, and none
+  timeVaryingParameters <- lapply(c(TRUE, FALSE), function(useDomains) {
+    c(
+      list(
+        cdm_database_schema = "cdm",
+        exposure_database_schema = "results",
+        exposure_table = "cohort",
+        cohort_table = if (useDomains) "#ccw_cohort" else "#ccw_sample",
+        last_event_day = 364
+      ),
+      stats::setNames(as.list(rep(useDomains, 8)), paste0("use_", CloneCensorWeight:::.timeVaryingDomains))
+    )
+  })
   return(list(
     CreateOrCountCohorts.sql = cohortParameters,
     SampleCohorts.sql = list(list(max_cohort_size = 1000)),
@@ -37,7 +50,13 @@ extractionSqlParameters <- function() {
     GetOutcomes.sql = lapply(cohortTables, function(table) {
       list(outcome_database_schema = "results", outcome_table = "cohort", outcome_ids = c(4, 5), cohort_table = table)
     }),
-    RemoveCohortTempTables.sql = list(list(sampled = TRUE), list(sampled = FALSE))
+    RemoveCohortTempTables.sql = list(list(sampled = TRUE), list(sampled = FALSE), list(sampled = FALSE, time_varying = TRUE)),
+    CreateTimeVaryingCovariateEvents.sql = timeVaryingParameters,
+    GetTimeVaryingCovariateEvents.sql = list(list()),
+    GetTimeVaryingCovariateOverlap.sql = list(
+      list(cdm_database_schema = "cdm", excluded_concept_ids = c(1, 2), excluded_ancestor_ids = 1),
+      list(cdm_database_schema = "cdm", excluded_concept_ids = 1, excluded_ancestor_ids = "")
+    )
   ))
 }
 
@@ -97,6 +116,43 @@ test_that("The cohort SQL includes each step only when requested", {
   expect_false(grepl("No prior treatment use", sql))
   sql <- render(action = "CREATE", remove_subjects_with_prior_treatment = TRUE)
   expect_true(grepl("INTO #ccw_cohort\\s+FROM no_prior_treatment", sql))
+})
+
+test_that("The time_varying flag drops every temp table of the custom time-varying covariates (plan T4)", {
+  skip_if_not_installed("SqlRender")
+  render <- function(sqlFilename, parameters) {
+    do.call(CloneCensorWeight:::.loadRenderTranslateSql, c(
+      list(sqlFilename = sqlFilename, dbms = "sql server", tempEmulationSchema = NULL),
+      parameters
+    ))
+  }
+  tables <- function(sql, pattern) unique(sub(".* ", "", regmatches(sql, gregexpr(pattern, sql))[[1]]))
+  expect_false(grepl("ccw_tvc", render("RemoveCohortTempTables.sql", list(sampled = TRUE))))
+  dropped <- tables(render("RemoveCohortTempTables.sql", list(sampled = FALSE, time_varying = TRUE)), "DROP TABLE #ccw_tvc_[a-z_]+")
+  created <- tables(render("CreateTimeVaryingCovariateEvents.sql", extractionSqlParameters()$CreateTimeVaryingCovariateEvents.sql[[1]]), "(INTO|CREATE TABLE) #ccw_tvc_[a-z_]+")
+  settings <- createTimeVaryingCovariateSettings(
+    covariates = list(createTimeVaryingCovariate(1, "Heart failure", domain = "condition", conceptIds = 316139)),
+    endDay = 30
+  )
+  inserted <- names(CloneCensorWeight:::.timeVaryingSpecTables(settings))
+  expect_setequal(dropped, c(created, inserted))
+  expect_length(dropped, 4)
+})
+
+test_that("runCcwAnalyses adds the excluded, not the included, concepts to the temporal settings", {
+  temporalSettings <- FeatureExtraction::createTemporalSequenceCovariateSettings(
+    useConditionOccurrence = TRUE,
+    timePart = "day",
+    timeInterval = 1,
+    sequenceStartDay = 0,
+    sequenceEndDay = 30,
+    includedCovariateConceptIds = 316139
+  )
+  refRow <- data.frame(excludedCovariateConceptIds = "1118084,1124300", includedCovariateConceptIds = "4329847")
+  result <- CloneCensorWeight:::.addCovariateConceptIds(temporalSettings, refRow, addIncluded = FALSE)
+  expect_equal(result$excludedCovariateConceptIds, c(1118084, 1124300))
+  expect_equal(result$includedCovariateConceptIds, 316139)
+  expect_equal(CloneCensorWeight:::.addCovariateConceptIds(temporalSettings, refRow)$includedCovariateConceptIds, c(4329847, 316139))
 })
 
 test_that("getDbCloneCensorWeightData checks its arguments", {

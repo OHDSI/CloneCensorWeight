@@ -49,7 +49,8 @@ which are used instead of weighting the clones again.}
 A tibble of class \code{CcwSensitivity} with columns \code{variant} (\code{"specified"} for the specified
 settings), \code{changes} (a description of the changed settings) and the columns of the estimates of
 \code{\link[=fitOutcomeModel]{fitOutcomeModel()}} (\code{estimand}, \code{estimate}, \code{logEstimate}, \code{seLogEstimate}, \code{se}, \code{lb95}, \code{ub95},
-\code{p}). The attribute \code{variants} holds the settings of each variant. Each censoring model is fit once
+\code{p}). The attribute \code{variants} holds the settings of each variant (with \code{useTimeVaryingCovariates}
+when the data have time-varying covariates). Each censoring model is fit once
 and shared by the variants that use it. Variants whose censoring models differ only in the
 \code{covariateTimeInteraction} their hazard models record (for example settings whose interaction
 columns are all left out, see \code{\link[=computeCcwDiagnostics]{computeCcwDiagnostics()}}) have the same models: with the same weight
@@ -70,7 +71,13 @@ truncation, not for \code{modelType = "km"}, which does not use the weights on t
 truncation \code{basis} of \code{\link[=createComputeWeightsArgs]{createComputeWeightsArgs()}} (with percentile truncation), and \code{msmWeights} of
 \code{\link[=createFitOutcomeModelArgs]{createFitOutcomeModelArgs()}} (not for \code{modelType = "km"}). An \code{initiateWithinModel} or \code{graceRegime}
 variant that the pooled logistic hazard model's \code{intervalLength} does not allow (see
-\code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}) is left out. Pass \code{variants} for other combinations.
+\code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}) is left out. When the data have time-varying covariates, the other
+value of \code{useTimeVaryingCovariates} is a variant too, unless the censoring models cannot use them (see
+\code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}), or, to switch them on, the outcome model uses
+\code{varianceEstimator = "stackedSandwich"}, which does not support them (left out with a message); the
+\code{changes} of an analysis with them on and \code{graceRegime = "binaryAtG"} (with an \code{"initiateWithin"}
+strategy) say that its initiate arm is not adjusted for them after \code{G}. Pass \code{variants} for other
+combinations.
 
 \code{graceRegime} is not a modelling choice: \code{"binaryAtG"} and \code{"naturalGrace"} define different
 \code{"initiateWithin"} regimes (see \code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}), so their estimates differ when the

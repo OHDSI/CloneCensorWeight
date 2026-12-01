@@ -22,6 +22,7 @@ simulateCloneCensorWeightData(
   effectRampDays = 30,
   initiationHazardDay0 = NULL,
   initiationCoefficientsDay0 = NULL,
+  timeVaryingConfounder = NULL,
   seed = NULL
 )
 }
@@ -65,11 +66,22 @@ to reach \code{treatmentEffect}.}
 \item{initiationCoefficientsDay0}{Log odds ratios of the initiation hazard of day 0 for the
 covariates, or \code{NULL} for \code{initiationCoefficients}.}
 
+\item{timeVaryingConfounder}{\code{NULL} (the default) for no time-varying confounder, or a list with
+\code{onsetHazard} (required: the daily probability of the onset when X = 0
+and untreated, strictly between 0 and 1), \code{onsetCoefficients} (log odds
+ratios of the onset hazard for the covariates), \code{initiationCoefficient},
+\code{outcomeCoefficient}, and \code{deathCoefficient} (log odds ratios of the
+daily initiation, outcome, and death hazards for L = 1), and
+\code{treatmentCoefficient} (log odds ratio of the onset hazard for being on
+the treatment); the coefficients not given are 0. Only with \code{dgp = "a"}
+(see details).}
+
 \item{seed}{The seed for the random number generator, or \code{NULL} to leave it as it
 is.}
 }
 \value{
-An object of type \link{CloneCensorWeightData}, with \code{metaData$simulationSettings}.
+An object of type \link{CloneCensorWeightData}, with \code{metaData$simulationSettings}, and with
+\code{timeVaryingConfounder} the time-varying covariate tables.
 }
 \description{
 Simulates a \link{CloneCensorWeightData} object from a daily discrete-time data-generating process
@@ -117,6 +129,22 @@ days 0 to \code{d} is \code{(1 - h)^(d + 1)} for a daily hazard \code{h}: with t
 \code{"neverInitiate"} strategy, or a \code{"notInitiateWithin"} strategy with a long grace period, then has
 almost no compliant persons late in follow-up, and its weights are extreme or undefined (a
 positivity violation). For such strategies, use a lower \code{initiationHazard} or a shorter \code{maxDays}.
+
+With \code{timeVaryingConfounder} (DGP \code{"a"} only), the DGP also has a time-varying confounder L, which
+starts at 0 and becomes 1 the day after its onset: L(k) = 1 if the onset came before day k. The
+daily probability of the onset (for persons with L = 0) is, on the logit scale,
+\code{qlogis(onsetHazard) + X \%*\% onsetCoefficients}, plus \code{treatmentCoefficient} from the day after the
+start of the treatment. L adds \code{initiationCoefficient}, \code{outcomeCoefficient}, and \code{deathCoefficient}
+to the logits of the daily initiation, outcome, and death hazards. So the onset changes the start
+and the start can change the onset, each from the next day on; L confounds the start and the outcome
+after day 0, which baseline covariates cannot adjust for. The confounder is stored as a time-varying
+covariate (see \link{CloneCensorWeightData}) with covariate ID 1003 (analysis ID 3, transform
+\code{"everSinceIndex"}, source \code{"simulation"}): one row per person whose onset is on or before the end of
+observation and before \code{maxDays}, with value 1 from the day after the onset to \code{maxDays}, and
+\code{metaData$timeVaryingCovariates} is \code{list(endDay = maxDays, lagDays = 1)}. With the default \code{lagDays = 1} of \code{\link[=createTimeVaryingCovariateSettings]{createTimeVaryingCovariateSettings()}}, an analysis thus sees L as the DGP uses it. Without
+\code{timeVaryingConfounder} (the default) the simulation draws no random numbers for it, so the data and
+\code{metaData$simulationSettings} are those of earlier versions; with it, the other random numbers of a
+\code{seed} are the same, and the onset is drawn after them.
 
 On one day, the outcome comes before death. The outcome, death, and the treatment start are
 recorded when they fall on or before the end of observation, which is the first of the observation

@@ -89,6 +89,15 @@ the two agree).
 \item \code{"neverInitiate"}: \code{W(d) = 1 / S(d - 1 | X)}.
 }
 
+With time-varying covariates (\code{useTimeVaryingCovariates = TRUE} in \code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}),
+\code{S(d | X)} of an initiation hazard model is the probability of not initiating on days \verb{0..d} along
+the person's own path: the product over the intervals \code{k} that end by day \code{d} of
+\verb{1 - expit(baseline(k) + X beta + L(k) gamma)}, where \code{L(k)} holds the time-varying covariates' values
+on the first day of interval \code{k}. A time-varying covariate with no initiations at its non-zero level
+(a structural zero, see \code{\link[=fitCensoringModels]{fitCensoringModels()}}) gives a factor of 1 where it is non-zero. The weights
+read \code{S} only up to the person's last day at risk, so they use time-varying covariates recorded
+before the person started.
+
 With \code{"deviationFirst"}, \code{S(d | X)} is used in place of \code{S(d - 1 | X)}, and the \code{"initiateWithin"}
 weight is \code{1 / pi(X)} from day \code{G} on (and the \code{"notInitiateWithin"} weight \code{1 / (1 - pi(X))} from
 day \code{G} on, with \code{postGraceModel = "binary"}). A clone that deviates on day \code{d} then does so before
