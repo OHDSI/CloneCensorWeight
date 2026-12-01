@@ -1090,11 +1090,15 @@ TimeBasis <- R6Class(
 #' `maxCohortSizeForFitting = 0`): when a fit would exceed it, `pieceInflationAction = "reduceSample"`
 #' fits on a smaller uniform sample of persons (with a message), and `"stop"` stops. Each engine counts its
 #' own data (one row per person or piece for `"plr"`, one per person and interval for `"lr"`), so under
-#' the budget the two engines can fit different samples.
+#' the budget the two engines can fit different samples. With `pieceStorage = "parentRows"` (the default),
+#' `"plr"` stores each person's baseline covariates once rather than on every piece (Cyclops parent rows).
+#' The budget's definition and default are the same either way: it counts the values a fit holds, so with
+#' parent rows (baseline values once per person) it rarely acts.
 #'
-#' Settings saved before these four arguments existed load with time-varying covariates off. When off,
-#' the four are stored as `NULL`, so the settings of analyses without time-varying covariates are
-#' unchanged.
+#' Settings saved before these four arguments existed load with time-varying covariates off, and settings
+#' saved with them on before `pieceStorage` existed load with `pieceStorage = "copied"`, the storage they
+#' were fit with. When off, the five are stored as `NULL`, so the settings of analyses without
+#' time-varying covariates are unchanged.
 #'
 #' @param hazardModelType          The hazard model: `"logistic"` (pooled logistic, the default) or
 #'                                 `"cox"` (see details for its ties caveat).
@@ -1174,7 +1178,7 @@ TimeBasis <- R6Class(
 #'                                 are not affected. No `tolerance` is set, since under `"super"` a logistic
 #'                                 fit ignores (and warns about) a tolerance given without a `convergenceType`.
 #' @param useTimeVaryingCovariates Use the time-varying covariates of the data in the censoring models?
-#'                                 See details. The next three arguments apply only when it is `TRUE`.
+#'                                 See details. The next four arguments apply only when it is `TRUE`.
 #' @param penalizeCustomTimeVaryingCovariates Penalize the covariates of
 #'                                 [createTimeVaryingCovariate()] by `prior`? By default they are not
 #'                                 penalized.
@@ -1185,6 +1189,15 @@ TimeBasis <- R6Class(
 #' @param pieceInflationAction     What to do when a fit would exceed the budget: `"reduceSample"` (fit
 #'                                 on a uniform sample of fewer persons, drawn with the seed of
 #'                                 `control`) or `"stop"`.
+#' @param pieceStorage             How the `"plr"` engine stores a person's baseline covariates when
+#'                                 time-varying covariates split the person into pieces: `"parentRows"`
+#'                                 (once per person; needs a Cyclops whose
+#'                                 [Cyclops::convertToCyclopsData()] has `parentCovariates`, otherwise
+#'                                 the fit copies them, with a message once per session) or `"copied"`
+#'                                 (on every piece, so the fit holds more values and the fit budget may
+#'                                 reduce its sample). Both give the same model on the same persons.
+#'                                 `"lr"` ignores it. The model's `timeVarying$diagnostics$pieceStorage`
+#'                                 says which was used.
 #'
 #' @return
 #' An object of type `FitCensoringModelsArgs`.
@@ -1224,7 +1237,8 @@ createFitCensoringModelsArgs <- function(hazardModelType = "logistic",
                                          useTimeVaryingCovariates = FALSE,
                                          penalizeCustomTimeVaryingCovariates = FALSE,
                                          maxPieceInflation = 1.5,
-                                         pieceInflationAction = "reduceSample") {
+                                         pieceInflationAction = "reduceSample",
+                                         pieceStorage = "parentRows") {
   args <- list()
   for (name in names(formals())) {
     args[[name]] <- get(name)
@@ -1234,7 +1248,7 @@ createFitCensoringModelsArgs <- function(hazardModelType = "logistic",
 
 # The fields of FitCensoringModelsArgs that are NULL, and left out of toList(), when
 # useTimeVaryingCovariates is off:
-.timeVaryingFitFields <- c("useTimeVaryingCovariates", "penalizeCustomTimeVaryingCovariates", "maxPieceInflation", "pieceInflationAction")
+.timeVaryingFitFields <- c("useTimeVaryingCovariates", "penalizeCustomTimeVaryingCovariates", "maxPieceInflation", "pieceInflationAction", "pieceStorage")
 
 FitCensoringModelsArgs <- R6Class(
   "FitCensoringModelsArgs",
@@ -1263,6 +1277,8 @@ FitCensoringModelsArgs <- R6Class(
     penalizeCustomTimeVaryingCovariates = NULL,
     maxPieceInflation = NULL,
     pieceInflationAction = NULL,
+    # Settings saved before this field existed load with the storage they were fit with:
+    pieceStorage = "copied",
     validate = function() {
       errorMessages <- checkmate::makeAssertCollection()
       checkmate::assertChoice(self$hazardModelType, c("cox", "logistic"), add = errorMessages)
@@ -1290,6 +1306,7 @@ FitCensoringModelsArgs <- R6Class(
         checkmate::assertFlag(self$penalizeCustomTimeVaryingCovariates, add = errorMessages)
         checkmate::assertNumber(self$maxPieceInflation, lower = 1, add = errorMessages)
         checkmate::assertChoice(self$pieceInflationAction, c("reduceSample", "stop"), add = errorMessages)
+        checkmate::assertChoice(self$pieceStorage, c("parentRows", "copied"), add = errorMessages)
       }
       checkmate::reportAssertions(collection = errorMessages)
     },

@@ -151,7 +151,7 @@ test_that("With time-varying covariates in the data, the sensitivity variants sw
   # switches them off stores them as NULL (the settings of an analysis without them):
   base <- list(fitCensoringModelsArgs = designArgs(), computeWeightsArgs = createComputeWeightsArgs(), fitOutcomeModelArgs = createFitOutcomeModelArgs())
   switched <- .applyVariant(base, list(fitCensoringModelsArgs = list(useTimeVaryingCovariates = TRUE)), "on")$fitCensoringModelsArgs
-  expect_equal(switched$toList()[.timeVaryingFitFields], list(useTimeVaryingCovariates = TRUE, penalizeCustomTimeVaryingCovariates = FALSE, maxPieceInflation = 1.5, pieceInflationAction = "reduceSample"))
+  expect_equal(switched$toList()[.timeVaryingFitFields], list(useTimeVaryingCovariates = TRUE, penalizeCustomTimeVaryingCovariates = FALSE, maxPieceInflation = 1.5, pieceInflationAction = "reduceSample", pieceStorage = "parentRows"))
   base$fitCensoringModelsArgs <- designArgs(useTimeVaryingCovariates = TRUE)
   switched <- .applyVariant(base, list(fitCensoringModelsArgs = list(useTimeVaryingCovariates = FALSE)), "off")$fitCensoringModelsArgs
   expect_identical(.settingsJson(switched$toList()), .settingsJson(designArgs()$toList()))

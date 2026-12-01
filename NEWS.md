@@ -35,6 +35,15 @@
     `maxCohortSizeForFitting`. Cox initiation hazard models,
     `initiateWithinModel = "hazard"` with `graceRegime = "binaryAtG"`, and
     `varianceEstimator = "stackedSandwich"` stop with the switch on.
+  - **Storage.** The `"plr"` engine stores each person's baseline covariates once (Cyclops parent rows;
+    `pieceStorage = "parentRows"`, the default) when the loaded Cyclops has them, and `"copied"` copies
+    them to each piece. The fit budget's definition and default are unchanged: it counts the values a
+    fit holds, so with parent rows it rarely reduces their sample (only when the persons' pieces beyond
+    their first, plus the time-varying values, exceed `maxPieceInflation - 1` times their baseline values
+    plus one per person). With a Cyclops without parent rows the fits copy them,
+    with a message once per session. Settings saved with the switch on before `pieceStorage` existed
+    load as `"copied"` and keep their fit keys; `diagnostics$pieceStorage` of the `timeVarying` element
+    says which storage a fit used.
   - **Weights and diagnostics.** The weights follow each person's path of covariates. `computePositivity()`
     keeps its meaning (the covariates are held after the last day at risk), calibration gains
     `"dailyHazard"` groupings, the grace-period selection check is stratified by the covariates' values

@@ -612,6 +612,16 @@ test_that("Time-varying covariate settings: off unchanged, round trips and valid
   expectRoundTrip(fitArgs, FitCensoringModelsArgs)
   expect_identical(FitCensoringModelsArgs$new(json = fitArgs$toJson())$maxPieceInflation, Inf)
   expect_true(isTRUE(createFitCensoringModelsArgs(useTimeVaryingCovariates = TRUE)$useTimeVaryingCovariates))
+  # pieceStorage (D12): "parentRows" by default, "copied" round-trips, settings saved with them on but
+  # without the field load as "copied" (the storage they were fit with), off stores NULL:
+  expect_equal(fitArgs$pieceStorage, "parentRows")
+  expectRoundTrip(createFitCensoringModelsArgs(useTimeVaryingCovariates = TRUE, pieceStorage = "copied"), FitCensoringModelsArgs)
+  untypedList <- jsonlite::fromJSON(fitArgs$toJson(), simplifyDataFrame = FALSE)
+  untypedList$pieceStorage <- NULL
+  expect_message(old <- FitCensoringModelsArgs$new(untypedList = untypedList), "saved without pieceStorage: filled with the current default pieceStorage = copied")
+  expect_equal(old$pieceStorage, "copied")
+  expect_error(createFitCensoringModelsArgs(useTimeVaryingCovariates = TRUE, pieceStorage = "x"), "pieceStorage")
+  expect_null(createFitCensoringModelsArgs(pieceStorage = "copied")$pieceStorage)
   createOnAnalysis <- function(getDbArgs = createGetDbCloneCensorWeightDataArgs(timeVaryingCovariateSettings = settings),
                                strategies = createTestStrategies(),
                                fitCensoringModelsArgs = fitArgs,

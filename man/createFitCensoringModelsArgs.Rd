@@ -26,7 +26,8 @@ createFitCensoringModelsArgs(
   useTimeVaryingCovariates = FALSE,
   penalizeCustomTimeVaryingCovariates = FALSE,
   maxPieceInflation = 1.5,
-  pieceInflationAction = "reduceSample"
+  pieceInflationAction = "reduceSample",
+  pieceStorage = "parentRows"
 )
 }
 \arguments{
@@ -124,7 +125,7 @@ are not affected. No \code{tolerance} is set, since under \code{"super"} a logis
 fit ignores (and warns about) a tolerance given without a \code{convergenceType}.}
 
 \item{useTimeVaryingCovariates}{Use the time-varying covariates of the data in the censoring models?
-See details. The next three arguments apply only when it is \code{TRUE}.}
+See details. The next four arguments apply only when it is \code{TRUE}.}
 
 \item{penalizeCustomTimeVaryingCovariates}{Penalize the covariates of
 \code{\link[=createTimeVaryingCovariate]{createTimeVaryingCovariate()}} by \code{prior}? By default they are not
@@ -138,6 +139,16 @@ budget either with \code{maxCohortSizeForFitting = 0}. See details.}
 \item{pieceInflationAction}{What to do when a fit would exceed the budget: \code{"reduceSample"} (fit
 on a uniform sample of fewer persons, drawn with the seed of
 \code{control}) or \code{"stop"}.}
+
+\item{pieceStorage}{How the \code{"plr"} engine stores a person's baseline covariates when
+time-varying covariates split the person into pieces: \code{"parentRows"}
+(once per person; needs a Cyclops whose
+\code{\link[Cyclops:convertToCyclopsData]{Cyclops::convertToCyclopsData()}} has \code{parentCovariates}, otherwise
+the fit copies them, with a message once per session) or \code{"copied"}
+(on every piece, so the fit holds more values and the fit budget may
+reduce its sample). Both give the same model on the same persons.
+\code{"lr"} ignores it. The model's \code{timeVarying$diagnostics$pieceStorage}
+says which was used.}
 }
 \value{
 An object of type \code{FitCensoringModelsArgs}.
@@ -363,11 +374,15 @@ keeps a fit's data within \code{maxPieceInflation} times what the same fit witho
 \code{maxCohortSizeForFitting = 0}): when a fit would exceed it, \code{pieceInflationAction = "reduceSample"}
 fits on a smaller uniform sample of persons (with a message), and \code{"stop"} stops. Each engine counts its
 own data (one row per person or piece for \code{"plr"}, one per person and interval for \code{"lr"}), so under
-the budget the two engines can fit different samples.
+the budget the two engines can fit different samples. With \code{pieceStorage = "parentRows"} (the default),
+\code{"plr"} stores each person's baseline covariates once rather than on every piece (Cyclops parent rows).
+The budget's definition and default are the same either way: it counts the values a fit holds, so with
+parent rows (baseline values once per person) it rarely acts.
 
-Settings saved before these four arguments existed load with time-varying covariates off. When off,
-the four are stored as \code{NULL}, so the settings of analyses without time-varying covariates are
-unchanged.
+Settings saved before these four arguments existed load with time-varying covariates off, and settings
+saved with them on before \code{pieceStorage} existed load with \code{pieceStorage = "copied"}, the storage they
+were fit with. When off, the five are stored as \code{NULL}, so the settings of analyses without
+time-varying covariates are unchanged.
 }
 \examples{
 args <- createFitCensoringModelsArgs(hazardModelType = "cox")

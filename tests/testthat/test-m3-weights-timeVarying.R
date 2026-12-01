@@ -47,13 +47,15 @@ createM3TvData <- function(fixture, rows, ref = tvRef, endDay = 60L, lagDays = 1
   ))
 }
 
-# m3Args() (unpenalized, no interactions) with the time-varying covariates on.
-tvArgs <- function(..., penalizeCustomTimeVaryingCovariates = FALSE, maxPieceInflation = 1.5, pieceInflationAction = "reduceSample") {
+# m3Args() (unpenalized, no interactions) with the time-varying covariates on (with Cyclops parent rows
+# wherever the loaded Cyclops has them).
+tvArgs <- function(..., penalizeCustomTimeVaryingCovariates = FALSE, maxPieceInflation = 1.5, pieceInflationAction = "reduceSample", pieceStorage = "parentRows") {
   args <- m3Args("logistic", ...)
   args$useTimeVaryingCovariates <- TRUE
   args$penalizeCustomTimeVaryingCovariates <- penalizeCustomTimeVaryingCovariates
   args$maxPieceInflation <- maxPieceInflation
   args$pieceInflationAction <- pieceInflationAction
+  args$pieceStorage <- pieceStorage
   return(args)
 }
 
@@ -245,6 +247,61 @@ test_that("Without the switch, data with time-varying covariates give the models
   off <- args$toList()
   expect_equal(.censoringFitKey("binary", "treatment", 10L, NULL, on, usesTimeVarying = FALSE), .censoringFitKey("binary", "treatment", 10L, NULL, off))
   expect_false(.censoringFitKey("hazard", "treatment", 10L, NULL, on, usesTimeVarying = TRUE) == .censoringFitKey("hazard", "treatment", 10L, NULL, off))
+  # pieceStorage (D12) matters to the "plr" hazard model only, and "copied" has the key of settings saved
+  # before it existed:
+  copied <- tvArgs(pieceStorage = "copied")$toList()
+  key <- function(component, argsList) .censoringFitKey(component, "treatment", 10L, NULL, argsList, usesTimeVarying = TRUE)
+  expect_equal(key("binary", on), key("binary", copied))
+  expect_false(key("hazard", on) == key("hazard", copied))
+  expect_equal(key("hazard", copied), key("hazard", copied[setdiff(names(copied), "pieceStorage")]))
+  on$pooledLogisticEngine <- "lr"
+  copied$pooledLogisticEngine <- "lr"
+  expect_equal(key("hazard", on), key("hazard", copied))
+})
+
+test_that("Cyclops parent rows give the copied pieces' hazard model, with fewer Cyclops values, and fall back to copies (D12)", {
+  skip_if_not(.cyclopsHasPooledLogistic(), "The loaded Cyclops has no plr")
+  args <- tvArgs(covariateTimeInteraction = "day0", prior = Cyclops::createPrior("laplace", variance = 1, exclude = 0))
+  fit <- function(pieceStorage) {
+    args$pieceStorage <- pieceStorage
+    return(fitCensoringModels(tvClones, tvData, args)[[1]])
+  }
+  args$pieceStorage <- "copied"
+  copiedResult <- suppressMessages(.fitCensoringModelsWithFits(tvClones, tvData, args))
+  copied <- copiedResult$models[[1]]
+  expect_equal(copied$timeVarying$diagnostics$pieceStorage, "copied")
+  # Args built by hand (pieceStorage NULL) are the default (.useParentRows()), so they do not reuse the
+  # copied fit, and their models record "parentRows":
+  args$pieceStorage <- NULL
+  messages <- capture_messages(hand <- .fitCensoringModelsWithFits(tvClones, tvData, args, fits = copiedResult$fits))
+  expect_false(any(grepl("Reusing the fitted", messages)))
+  expect_equal(attr(hand$models, "metaData")$fitCensoringModelsArgs$pieceStorage, "parentRows")
+  # A Cyclops without parent rows: the fit copies, with a message (once per session, so made verbose),
+  # which an analysis without a pooled logistic hazard model (the natural-grace binary model at G) skips:
+  startClones <- buildM3Clones(tvFixture$persons, list(
+    createTreatmentStrategy(1, "Start", "initiateWithin", graceEnd = 7),
+    createTreatmentStrategy(2, "Start too", "initiateWithin", graceEnd = 7)
+  ))
+  on.exit(close(startClones))
+  local({
+    local_mocked_bindings(.cyclopsHasParentRows = function() FALSE)
+    rlang::local_options(rlib_message_verbosity = "verbose")
+    suppressMessages(expect_message(fallback <- fit("parentRows"), "has no parent rows"))
+    expect_equal(fallback$timeVarying$diagnostics$pieceStorage, "copied")
+    expect_identical(fallback$coefficients, copied$coefficients)
+    binaryArgs <- tvArgs()
+    binaryArgs$graceRegime <- "naturalGrace"
+    messages <- capture_messages(fitCensoringModels(startClones, tvData, binaryArgs))
+    expect_false(any(grepl("has no parent rows", messages)))
+  })
+  skip_if_not(.cyclopsHasParentRows(), "The loaded Cyclops has no parent rows")
+  parent <- suppressMessages(fit("parentRows"))
+  diagnostics <- parent$timeVarying$diagnostics
+  expect_equal(diagnostics$pieceStorage, "parentRows")
+  expect_equal(parent$coefficients, copied$coefficients, tolerance = 1e-10)
+  expect_lt(diagnostics$cyclopsValues, copied$timeVarying$diagnostics$cyclopsValues)
+  expect_equal(diagnostics$cyclopsValuesWithoutTimeVarying, copied$timeVarying$diagnostics$cyclopsValuesWithoutTimeVarying)
+  expect_equal(diagnostics$fitSample, copied$timeVarying$diagnostics$fitSample)
 })
 
 test_that("The natural-grace binary model at G uses L(G), as glm, and fits with a custom covariate that is 1 for everyone at G (plan T5d, T5j)", {
