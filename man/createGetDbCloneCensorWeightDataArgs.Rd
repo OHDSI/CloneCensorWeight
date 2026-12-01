@@ -12,7 +12,8 @@ createGetDbCloneCensorWeightDataArgs(
   priorUseLookback = 365,
   removeSubjectsWithPriorTreatment = TRUE,
   maxCohortSize = 0,
-  covariateSettings = FeatureExtraction::createDefaultCovariateSettings()
+  covariateSettings = FeatureExtraction::createDefaultCovariateSettings(),
+  timeVaryingCovariateSettings = NULL
 )
 }
 \arguments{
@@ -53,7 +54,23 @@ descendants (\code{excludedCovariateConceptIds} with
 \code{addDescendantsToExclude = TRUE}) and the drug classes that
 contain it, such as its ATC groups, which are ancestors of
 the ingredient rather than descendants. Otherwise the
-censoring models can stop with a high-correlation error.}
+censoring models can stop with a high-correlation error.
+Temporal settings (with \code{temporal} or \code{temporalSequence}
+\code{TRUE}) are not allowed: the baseline covariates have one
+value per person. For covariates that change after the
+index date, use \code{timeVaryingCovariateSettings}.}
+
+\item{timeVaryingCovariateSettings}{An object of type \code{TimeVaryingCovariateSettings} as created
+using \code{\link[=createTimeVaryingCovariateSettings]{createTimeVaryingCovariateSettings()}}, or \code{NULL} (the
+default) for no time-varying covariates. The censoring
+models use them only with \code{useTimeVaryingCovariates = TRUE}
+in \code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}, so one extraction serves
+analyses with and without them. The value of a time-varying
+covariate on day \code{d} is its state on day \code{d - lagDays}: a
+record of day \code{k} acts from day \code{k + lagDays} (1 by
+default), because it can follow the treatment decision of
+day \code{k}. See \code{\link[=createTimeVaryingCovariate]{createTimeVaryingCovariate()}} for the records
+before the index date.}
 }
 \value{
 An object of type \code{GetDbCloneCensorWeightDataArgs}.

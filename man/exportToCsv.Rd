@@ -63,7 +63,17 @@ end of the grace periods, see \code{\link[=computeCovariateBalance]{computeCovar
 coefficients) and \code{ccw_censoring_model_dist} (the density of the predicted probability of
 starting the treatment, from \code{\link[=computePositivity]{computePositivity()}}), \code{ccw_weight_dist} (from
 \code{\link[=computeWeightSummary]{computeWeightSummary()}}) and \code{ccw_cumulative_incidence} (from \code{\link[=computeCumulativeIncidence]{computeCumulativeIncidence()}}).
-\item \code{ccw_covariate} and \code{ccw_covariate_analysis}: the covariates of each analysis.
+\item \code{ccw_covariate} and \code{ccw_covariate_analysis}: the covariates of each analysis, including the
+time-varying covariates of its data (see \code{\link[=createTimeVaryingCovariateSettings]{createTimeVaryingCovariateSettings()}}), whose covariate
+and analysis IDs differ from those of the baseline covariates. The coefficients of the time-varying
+covariates of the censoring models that use them (\code{useTimeVaryingCovariates = TRUE} in
+\code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}) are terms of \code{ccw_censoring_model}; a structural zero (the
+non-zero level of a covariate without initiations, whose coefficient is \code{-Inf} and hazard 0) has a
+null coefficient.
+\item \code{ccw_time_varying_balance}: for the outcomes of interest of analyses whose data have time-varying
+covariates, \code{\link[=computeTimeVaryingBalance]{computeTimeVaryingBalance()}} of the censoring models, which \code{\link[=runCcwAnalyses]{runCcwAnalyses()}} computes
+once per censoring-model file. Other analyses have no rows in it, so the file of a site without
+time-varying covariates has only its header.
 }
 
 Strategies are identified by their \code{strategyId} (see \code{\link[=createTreatmentStrategy]{createTreatmentStrategy()}}): tables per
@@ -73,7 +83,12 @@ strategy have \code{strategy_id}, and tables that compare the two strategies of 
 To preserve privacy, counts in the columns flagged \code{minCellCount} in the specifications that are
 greater than 0 and smaller than \code{minCellCount} are written as \code{-minCellCount}, as in CohortMethod.
 Means of the covariate balance are censored likewise, at \code{minCellCount} divided by the number of
-clones they are computed on.
+clones they are computed on, and those of \code{ccw_time_varying_balance} at \code{minCellCount} divided by the
+number of persons of their group (at risk, or following the strategy). Since the latter are means over
+person-days, which one person can dominate, the means of a group in which fewer than \code{minCellCount}
+persons (but at least one) have a non-zero value of the covariate on one of their person-days in the
+band are also censored, whatever their value, and written as \code{-minCellCount} divided by the persons of
+the group.
 }
 \examples{
 \dontrun{

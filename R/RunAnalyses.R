@@ -129,7 +129,8 @@ createDefaultCcwMultiThreadingSettings <- function(maxCores) {
 #'    `getDbCloneCensorWeightDataArgs` and target, treatment and comparator treatment cohort, with all
 #'    outcomes of the combinations that use it. The `excludedCovariateConceptIds` and
 #'    `includedCovariateConceptIds` of the target-treatment-outcomes are added to the covariate
-#'    settings.
+#'    settings, and their `excludedCovariateConceptIds` to the FeatureExtraction settings of the
+#'    time-varying covariates (`temporalCovariateSettings` of [createTimeVaryingCovariateSettings()]).
 #' 2. **Study populations** (`StudyPop_l<l>_s<s>_..._o<o>.rds`): [createStudyPopulation()] per data,
 #'    study population settings and outcome, for outcomes of interest. The `priorOutcomeLookback`,
 #'    `riskWindowStart`, `startAnchor`, `riskWindowEnd` and `endAnchor` of an outcome (see
@@ -145,7 +146,14 @@ createDefaultCcwMultiThreadingSettings <- function(maxCores) {
 #'    outcome's study population (`_o<o>`). The models of one censoring population are fit by one
 #'    thread, and a model shared by strategies of different analyses is fit once: for example the
 #'    binary model of an `initiateWithin(G)` strategy, whether the comparator is
-#'    `notInitiateWithin(G)` or `neverInitiate`.
+#'    `notInitiateWithin(G)` or `neverInitiate`. The diagnostics that depend only on the censoring
+#'    models are computed once per censoring-model file and saved beside it: [computePositivity()]
+#'    (`Positivity_l<l>_s<s>_m<m>_..[_o<o>].rds`), which the outcome models' diagnostics use for every
+#'    outcome, and, when the data have time-varying covariates (`timeVaryingCovariateSettings` of
+#'    [createGetDbCloneCensorWeightDataArgs()]), [computeTimeVaryingBalance()]
+#'    (`TvBalance_l<l>_s<s>_m<m>_..[_o<o>].rds`), which [exportToCsv()] exports. With
+#'    `refitCensoringModelsForEveryOutcome = TRUE`, the balance is computed only for the outcomes of
+#'    interest, the only ones exported.
 #' 4. **Weights** are computed by [computeCensoringWeights()] when needed and not saved.
 #' 5. **Covariate balance** (`Balance_l<l>_s<s>_m<m>_w<w>_b<b>_..[_o<o>].rds`):
 #'    [computeCovariateBalance()] at the end of the grace periods, on the weighted clones of the
@@ -158,7 +166,8 @@ createDefaultCcwMultiThreadingSettings <- function(maxCores) {
 #'    weighted clones of the outcome's study population. With censoring models shared across outcomes,
 #'    every bootstrap replicate refits them on its own study population without an outcome, as for the
 #'    full data. The saved `CcwOutcomeModel` also holds
-#'    `diagnostics`: the [computeMdrr()] result, [computePositivity()] of the censoring models, and,
+#'    `diagnostics`: the [computeMdrr()] result, [computePositivity()] of the censoring models (from
+#'    stage 3), and,
 #'    for outcomes of interest, [computeWeightSummary()] of the weighted clones (whose values the
 #'    diagnostics use for every outcome) and `curves`, from [computeCumulativeIncidence()] at every
 #'    event time, every 30 days and the horizons, `attrition` (that of the clones) and
@@ -363,6 +372,12 @@ runCcwAnalyses <- function(connectionDetails = NULL,
       refRow <- subset[i, ]
       getDbArgs <- getAnalysis(refRow$analysisId)$getDbCloneCensorWeightDataArgs$clone()
       getDbArgs$covariateSettings <- .addCovariateConceptIds(getDbArgs$covariateSettings, refRow)
+      if (!is.null(getDbArgs$timeVaryingCovariateSettings$temporalCovariateSettings)) {
+        # Only the excluded concepts: included ones would widen the chosen concepts of the temporal settings.
+        timeVaryingSettings <- getDbArgs$timeVaryingCovariateSettings$clone()
+        timeVaryingSettings$temporalCovariateSettings <- .addCovariateConceptIds(timeVaryingSettings$temporalCovariateSettings, refRow, addIncluded = FALSE)
+        getDbArgs$timeVaryingCovariateSettings <- timeVaryingSettings
+      }
       outcomeIds <- unique(referenceTable$outcomeId[referenceTable$ccwDataFile == refRow$ccwDataFile])
       list(
         args = list(
@@ -411,8 +426,10 @@ runCcwAnalyses <- function(connectionDetails = NULL,
 
   # Censoring models -----------------------------------------------------------------------------
   # One task per censoring population, which fits the models of all its analyses, so a model shared by
-  # strategies of several analyses is fit once.
-  subset <- referenceTable[!duplicated(referenceTable$censoringModelFile) & toCompute(referenceTable$censoringModelFile), ]
+  # strategies of several analyses is fit once. It also computes the diagnostics that depend only on the
+  # censoring models, once per censoring-model file, also for a file that exists without them:
+  diagnosticsMissing <- toCompute(referenceTable$positivityFile) | toCompute(referenceTable$timeVaryingBalanceFile)
+  subset <- referenceTable[!duplicated(referenceTable$censoringModelFile) & (toCompute(referenceTable$censoringModelFile) | diagnosticsMissing), ]
   if (nrow(subset) > 0) {
     message("*** Fitting censoring models ***")
     groups <- split(seq_len(nrow(subset)), subset$censoringGroup)
@@ -425,6 +442,7 @@ runCcwAnalyses <- function(connectionDetails = NULL,
         createStudyPopulationArgs = .getStudyPopulationArgs(specifications, getAnalysis(refRow$analysisId), refRow),
         studyPopFile = if (specifications$refitCensoringModelsForEveryOutcome) path(refRow$studyPopFile) else "",
         existingModelFiles = vapply(groupFiles[!toCompute(groupFiles)], path, character(1)),
+        positivityThreshold = specifications$ccwDiagnosticThresholds$positivityThreshold,
         models = lapply(rows, function(row) {
           analysis <- getAnalysis(subset$analysisId[row])
           fitCensoringModelsArgs <- analysis$fitCensoringModelsArgs$clone()
@@ -432,7 +450,9 @@ runCcwAnalyses <- function(connectionDetails = NULL,
           list(
             createClonesArgs = analysis$createClonesArgs,
             fitCensoringModelsArgs = fitCensoringModelsArgs,
-            censoringModelFile = path(subset$censoringModelFile[row])
+            censoringModelFile = path(subset$censoringModelFile[row]),
+            positivityFile = path(subset$positivityFile[row]),
+            timeVaryingBalanceFile = path(subset$timeVaryingBalanceFile[row])
           )
         })
       )
@@ -495,10 +515,10 @@ runCcwAnalyses <- function(connectionDetails = NULL,
         createClonesArgs = analysis$createClonesArgs,
         fitCensoringModelsArgs = fitCensoringModelsArgs,
         censoringModelFile = path(refRow$censoringModelFile),
+        positivityFile = path(refRow$positivityFile),
         computeWeightsArgs = analysis$computeWeightsArgs,
         fitOutcomeModelArgs = fitOutcomeModelArgs,
         bootstrapThreads = multiThreadingSettings$bootstrapThreads,
-        positivityThreshold = specifications$ccwDiagnosticThresholds$positivityThreshold,
         outcomeModelFile = path(refRow$outcomeModelFile)
       )
     })
@@ -576,7 +596,7 @@ runCcwAnalyses <- function(connectionDetails = NULL,
   return(createStudyPopulationArgs)
 }
 
-.addCovariateConceptIds <- function(covariateSettings, refRow) {
+.addCovariateConceptIds <- function(covariateSettings, refRow, addIncluded = TRUE) {
   isList <- !is(covariateSettings, "covariateSettings")
   if (!isList) {
     covariateSettings <- list(covariateSettings)
@@ -590,10 +610,12 @@ runCcwAnalyses <- function(connectionDetails = NULL,
       conceptIds(refRow$excludedCovariateConceptIds),
       covariateSettings[[i]]$excludedCovariateConceptIds
     ))
-    covariateSettings[[i]]$includedCovariateConceptIds <- unique(c(
-      conceptIds(refRow$includedCovariateConceptIds),
-      covariateSettings[[i]]$includedCovariateConceptIds
-    ))
+    if (addIncluded) {
+      covariateSettings[[i]]$includedCovariateConceptIds <- unique(c(
+        conceptIds(refRow$includedCovariateConceptIds),
+        covariateSettings[[i]]$includedCovariateConceptIds
+      ))
+    }
   }
   if (!isList) {
     covariateSettings <- covariateSettings[[1]]
@@ -613,6 +635,8 @@ runCcwAnalyses <- function(connectionDetails = NULL,
       loadArgs = .settingsJson(analysis$getDbCloneCensorWeightDataArgs$toList()),
       censoringArgs = .censoringSettingsJson(analysis),
       weightsArgs = .settingsJson(analysis$computeWeightsArgs$toList()),
+      # Its data have time-varying covariates:
+      timeVarying = !is.null(analysis$getDbCloneCensorWeightDataArgs$timeVaryingCovariateSettings),
       balanceArgs = if (is.null(analysis$computeCovariateBalanceArgs) ||
         all(vapply(analysis$createClonesArgs$strategies, function(strategy) is.null(strategy$graceEnd), logical(1)))) {
         ""
@@ -674,6 +698,13 @@ runCcwAnalyses <- function(connectionDetails = NULL,
     "CensModel_l%d_s%d_m%d%s%s.rds",
     referenceTable$loadId, referenceTable$censoringPopId, referenceTable$censoringId, tt, censoringO
   )
+  referenceTable$positivityFile <- .positivityFile(referenceTable$censoringModelFile)
+  # The export reads the time-varying balance of the outcomes of interest only:
+  referenceTable$timeVaryingBalanceFile <- ifelse(
+    referenceTable$timeVarying & !(refit & !referenceTable$outcomeOfInterest),
+    .timeVaryingBalanceFile(referenceTable$censoringModelFile),
+    ""
+  )
   referenceTable$balanceFile <- ifelse(
     referenceTable$balanceArgs == "" | (refit & !referenceTable$outcomeOfInterest),
     "",
@@ -728,6 +759,17 @@ runCcwAnalyses <- function(connectionDetails = NULL,
     dir.create(folder)
   }
   return(referenceTable)
+}
+
+# The files of the diagnostics that depend only on the censoring models, computed once per censoring-model
+# file CensModel_<stem>.rds (plan section 9): Positivity_<stem>.rds (computePositivity()), and, for data
+# with time-varying covariates, TvBalance_<stem>.rds (computeTimeVaryingBalance()).
+.positivityFile <- function(censoringModelFile) {
+  return(sub("^CensModel_", "Positivity_", censoringModelFile))
+}
+
+.timeVaryingBalanceFile <- function(censoringModelFile) {
+  return(sub("^CensModel_", "TvBalance_", censoringModelFile))
 }
 
 .publicReferenceTable <- function(referenceTable) {
@@ -906,7 +948,10 @@ runCcwAnalyses <- function(connectionDetails = NULL,
 }
 
 # Fits the censoring models of the analyses of one censoring population, reusing the fits of the models
-# already saved for it and those of earlier analyses of the task.
+# already saved for it and those of earlier analyses of the task, and computes the diagnostics that
+# depend only on the censoring models, once per censoring-model file: the positivity, which the outcome
+# tasks read, and the balance of the time-varying covariates (data with time-varying covariates), which
+# the export reads. For a model file that exists, only its missing diagnostics are computed.
 .doFitCensoringModels <- function(params) {
   data <- .getCcwData(params$ccwDataFile)
   population <- .getPopulation(data, params$outcomeId, params$createStudyPopulationArgs, params$studyPopFile)
@@ -917,12 +962,28 @@ runCcwAnalyses <- function(connectionDetails = NULL,
   }
   for (model in params$models) {
     clones <- createClones(population, data, model$createClonesArgs)
-    result <- tryCatch(
-      .fitCensoringModelsWithFits(clones, data, model$fitCensoringModelsArgs, fits = fits),
+    tryCatch(
+      {
+        fitted <- !file.exists(model$censoringModelFile)
+        if (fitted) {
+          # Diagnostics of earlier models would be reused if the task stopped after saving the new ones:
+          unlink(c(model$positivityFile, model$timeVaryingBalanceFile))
+          result <- .fitCensoringModelsWithFits(clones, data, model$fitCensoringModelsArgs, fits = fits)
+          fits <- result$fits
+          censoringModels <- result$models
+          .saveFile(censoringModels, model$censoringModelFile)
+        } else {
+          censoringModels <- readRDS(model$censoringModelFile)
+        }
+        if (fitted || !file.exists(model$positivityFile)) {
+          .saveFile(computePositivity(clones, censoringModels, threshold = params$positivityThreshold), model$positivityFile)
+        }
+        if (model$timeVaryingBalanceFile != "" && (fitted || !file.exists(model$timeVaryingBalanceFile))) {
+          .saveFile(computeTimeVaryingBalance(censoringModels, data), model$timeVaryingBalanceFile)
+        }
+      },
       finally = close(clones)
     )
-    fits <- result$fits
-    .saveFile(result$models, model$censoringModelFile)
   }
   return(NULL)
 }
@@ -965,12 +1026,15 @@ runCcwAnalyses <- function(connectionDetails = NULL,
   } else {
     outcomeModel <- fitOutcomeModel(weightedClones, fitOutcomeModelArgs, cloneCensorWeightData = data)
   }
+  # The positivity of the censoring models, computed once per censoring-model file, with the labels of
+  # this analysis' strategies (analyses that differ only in them share the file):
+  positivity <- readRDS(params$positivityFile)
+  attr(positivity, "strategyLabels") <- vapply(attr(clones, "metaData")$strategies, function(strategy) as.character(strategy$label), character(1))
   outcomeModel$diagnostics <- .computeOutcomeDiagnostics(
     clones = clones,
     weightedClones = weightedClones,
-    censoringModels = censoringModels,
     fitOutcomeModelArgs = fitOutcomeModelArgs,
-    positivityThreshold = params$positivityThreshold,
+    positivity = positivity,
     keepWeightSummary = params$outcomeOfInterest
   )
   if (params$outcomeOfInterest) {
@@ -1027,7 +1091,7 @@ runCcwAnalyses <- function(connectionDetails = NULL,
 # - positivity: the smallest predicted probability of following a strategy (the probability of
 #   starting by the end of the horizon for "initiateWithin", of not starting for the others), over the
 #   censoring models of both strategies, and positivityShareExtreme, the largest shareExtreme of
-#   computePositivity();
+#   `positivity`, computePositivity() of the censoring models;
 # - from computeWeightSummary(): essFraction, the smallest effectiveSampleShare, and maxWeight, the
 #   largest weight, after truncation, and maxWeightBeforeTruncation, over the strategies, bands of days,
 #   and the scales of the weights the estimates use (that of computeCensoringWeights(), used by
@@ -1036,12 +1100,10 @@ runCcwAnalyses <- function(connectionDetails = NULL,
 #   summary itself is kept with keepWeightSummary (outcomes of interest).
 .computeOutcomeDiagnostics <- function(clones,
                                        weightedClones,
-                                       censoringModels,
                                        fitOutcomeModelArgs,
-                                       positivityThreshold,
+                                       positivity,
                                        keepWeightSummary) {
   mdrr <- computeMdrr(clones, modelType = if (fitOutcomeModelArgs$modelType == "logistic") "logistic" else "cox")
-  positivity <- computePositivity(clones, censoringModels, threshold = positivityThreshold)
   types <- vapply(attr(clones, "metaData")$strategies, function(strategy) strategy$type, character(1))
   following <- ifelse(types[positivity$strategyId] == "initiateWithin", positivity$min, 1 - positivity$max)
   shareExtreme <- if (nrow(positivity) == 0) NA_real_ else max(positivity$shareExtreme)

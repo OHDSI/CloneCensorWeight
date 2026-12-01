@@ -189,8 +189,60 @@ test_that("show and summary", {
   expect_equal(s$treatmentCounts$personCount, length(unique(tables$treatments$rowId)))
   expect_equal(s$covariateCount, 5)
   expect_equal(s$covariateValueCount, nrow(tables$covariates))
+  # Data without time-varying covariates have no such tables or summary:
+  expect_false(any(grepl("timeVarying", names(data))))
+  expect_null(s$timeVaryingCovariates)
   messages <- capture_messages(capture.output(print(s)))
   expect_true(any(grepl("CloneCensorWeightData object summary", messages)))
+})
+
+test_that("CloneCensorWeightData with time-varying covariates: save and load, checks, summary (plan T2)", {
+  tables <- createFoundationTables(n = 10)
+  timeVaryingCovariates <- data.frame(
+    rowId = c(1, 2, 2, 3),
+    covariateId = c(1950, 2950, 2950, 1950),
+    startDay = c(3, 0, 5, 10),
+    endDay = c(30, 4, 30, 30),
+    covariateValue = c(1, 120, 95, 1)
+  )
+  timeVarying <- list(
+    timeVaryingCovariates = timeVaryingCovariates,
+    timeVaryingCovariateRef = data.frame(
+      covariateId = c(1950, 2950),
+      covariateName = c("Heart failure", "Heart rate"),
+      analysisId = 950,
+      conceptId = c(NA, 3027018),
+      transform = c("everSinceIndex", "lastValue"),
+      isBinary = c("Y", "N"),
+      source = "custom"
+    ),
+    timeVaryingAnalysisRef = data.frame(
+      analysisId = 950, analysisName = "Custom time-varying covariates", domainId = "Custom",
+      startDay = 0, endDay = 30, isBinary = "N", missingMeansZero = "Y"
+    )
+  )
+  tables$metaData$timeVaryingCovariates <- list(endDay = 30, lagDays = 1)
+  data <- do.call(createCloneCensorWeightData, c(tables, timeVarying))
+  file <- tempfile(fileext = ".zip")
+  on.exit(unlink(file))
+
+  expect_type(dplyr::pull(data$timeVaryingCovariates, "startDay"), "integer")
+  s <- summary(data)
+  expect_equal(s$timeVaryingCovariates[c("covariateCount", "intervalCount", "indexDates")], list(covariateCount = 2, intervalCount = 4, indexDates = 3))
+  expect_true(any(grepl("Time-varying covariates \\(through day 30", capture_messages(capture.output(print(s))))))
+  saved <- dplyr::collect(data$timeVaryingCovariates)
+  suppressMessages(saveCloneCensorWeightData(data, file))
+  loaded <- loadCloneCensorWeightData(file)
+  on.exit(close(loaded), add = TRUE)
+  expect_equal(dplyr::collect(loaded$timeVaryingCovariates), saved)
+  expect_equal(dplyr::pull(loaded$timeVaryingCovariateRef, "transform"), c("everSinceIndex", "lastValue"))
+  expect_equal(attr(loaded, "metaData")$timeVaryingCovariates, list(endDay = 30, lagDays = 1))
+
+  overlapping <- timeVarying
+  overlapping$timeVaryingCovariates$startDay[3] <- 4
+  expect_error(do.call(createCloneCensorWeightData, c(tables, overlapping)), "1 rows of timeVaryingCovariates that overlap an earlier row")
+  tables$metaData$timeVaryingCovariates <- NULL
+  expect_error(do.call(createCloneCensorWeightData, c(tables, timeVarying)), "metaData\\$timeVaryingCovariates")
 })
 
 test_that("CohortMethod::createStudyPopulation runs on CloneCensorWeightData and keeps daysToDeath", {

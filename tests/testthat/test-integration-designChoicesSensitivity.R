@@ -130,3 +130,33 @@ test_that("Interaction settings that leave out every interaction column share on
   # interval), so each has its own fit, also when the model without interactions was fit before:
   expect_equal(run(4, variants)$fits, 3)
 })
+
+test_that("With time-varying covariates in the data, the sensitivity variants switch them, unless the models or the stacked sandwich cannot use them (plan T10)", {
+  strategies <- designStrategies()
+  variants <- function(fitCensoringModelsArgs, fitOutcomeModelArgs = createFitOutcomeModelArgs()) {
+    names(.defaultSensitivityVariants(strategies, fitCensoringModelsArgs, createComputeWeightsArgs(), fitOutcomeModelArgs, timeVarying = TRUE))
+  }
+  # Off: the variant that switches them on, left out with the stacked sandwich, and with the Cox model:
+  expect_true("useTimeVaryingCovariates = TRUE" %in% variants(designArgs()))
+  expect_message(off <- variants(designArgs(), createFitOutcomeModelArgs(varianceEstimator = "stackedSandwich")), "useTimeVaryingCovariates = TRUE is left out")
+  expect_false(any(grepl("useTimeVaryingCovariates", off)))
+  expect_false(any(grepl("useTimeVaryingCovariates", variants(designArgs(hazardModelType = "cox", covariateTimeInteraction = "none")))))
+  # On, with graceRegime = "binaryAtG": the variant that switches them off; initiateWithinModel = "hazard"
+  # cannot use them under that regime, so it is left out:
+  on <- variants(designArgs(useTimeVaryingCovariates = TRUE))
+  expect_true("useTimeVaryingCovariates = FALSE" %in% on)
+  expect_false("initiateWithinModel = hazard" %in% on)
+  expect_true("graceRegime = naturalGrace" %in% on)
+  # A variant that switches them on gets the defaults of the other time-varying settings, one that
+  # switches them off stores them as NULL (the settings of an analysis without them):
+  base <- list(fitCensoringModelsArgs = designArgs(), computeWeightsArgs = createComputeWeightsArgs(), fitOutcomeModelArgs = createFitOutcomeModelArgs())
+  switched <- .applyVariant(base, list(fitCensoringModelsArgs = list(useTimeVaryingCovariates = TRUE)), "on")$fitCensoringModelsArgs
+  expect_equal(switched$toList()[.timeVaryingFitFields], list(useTimeVaryingCovariates = TRUE, penalizeCustomTimeVaryingCovariates = FALSE, maxPieceInflation = 1.5, pieceInflationAction = "reduceSample"))
+  base$fitCensoringModelsArgs <- designArgs(useTimeVaryingCovariates = TRUE)
+  switched <- .applyVariant(base, list(fitCensoringModelsArgs = list(useTimeVaryingCovariates = FALSE)), "off")$fitCensoringModelsArgs
+  expect_identical(.settingsJson(switched$toList()), .settingsJson(designArgs()$toList()))
+  # Analyses with them on and graceRegime = "binaryAtG" say that the initiate arm is not adjusted for them
+  # after G:
+  expect_equal(.withTimeVaryingNote("", designArgs(useTimeVaryingCovariates = TRUE), strategies), "initiate arm not adjusted for time-varying covariates after G")
+  expect_equal(.withTimeVaryingNote("x = 1", designArgs(useTimeVaryingCovariates = TRUE, graceRegime = "naturalGrace"), strategies), "x = 1")
+})

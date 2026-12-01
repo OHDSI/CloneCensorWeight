@@ -117,6 +117,15 @@ including those before the index date. \code{daysToDeath} is the number of days 
 person's earliest death date in the CDM \code{death} table (\code{NA} if none); it is not restricted to the
 observation period. Covariates are constructed by FeatureExtraction at the index date.
 
+With \code{timeVaryingCovariateSettings} (see \code{\link[=createTimeVaryingCovariateSettings]{createTimeVaryingCovariateSettings()}}), the time-varying
+covariates are also extracted, from the records in the index observation period up to day \code{endDay - lagDays}, and stored as intervals (see \link{CloneCensorWeightData}). The numbers of rows fetched, events
+and intervals per analysis, and of the days on which a value changes per index date, are reported in a
+message and kept in \code{metaData$timeVaryingCovariates$counts}. A warning is given when the concepts of a
+covariate of \code{\link[=createTimeVaryingCovariate]{createTimeVaryingCovariate()}} (with their descendants when requested) include a concept
+excluded from the baseline covariates (\code{excludedCovariateConceptIds} of \code{covariateSettings}, which
+\code{\link[=runCcwAnalyses]{runCcwAnalyses()}} fills with the treatments' concepts): such a covariate can encode the treatment
+itself. The extraction stops when a time-varying analysis ID is also a baseline analysis ID.
+
 All cohorts must be in tables with the format of the CDM \code{cohort} table: \code{cohort_definition_id},
 \code{subject_id}, \code{cohort_start_date}, and \code{cohort_end_date}.
 

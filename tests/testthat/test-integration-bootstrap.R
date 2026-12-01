@@ -616,6 +616,50 @@ test_that("A reweight replicate equals a copy replicate and leaves out persons d
   expect_false(rowId1 %in% models[[2]]$predictions$rowId)
 })
 
+test_that("With time-varying covariates, the copies carry them and reweight replicates equal copy replicates (plan T11)", {
+  # bootstrapData() with a custom time-varying covariate (1950): an onset from a random day for about half
+  # the persons.
+  simulated <- bootstrapData(n = 60, seed = 3)
+  tables <- lapply(c(cohorts = "cohorts", outcomes = "outcomes", treatments = "treatments", covariates = "covariates", covariateRef = "covariateRef", analysisRef = "analysisRef"), function(table) as.data.frame(dplyr::collect(simulated[[table]])))
+  metaData <- attr(simulated, "metaData")
+  close(simulated)
+  set.seed(3)
+  onset <- tables$cohorts$rowId[runif(60) < 0.5]
+  metaData$timeVaryingCovariates <- list(endDay = 15L, lagDays = 1L)
+  data <- do.call(createCloneCensorWeightData, c(tables, list(
+    metaData = metaData,
+    timeVaryingCovariates = data.frame(rowId = onset, covariateId = 1950, startDay = sample(1:8, length(onset), replace = TRUE), endDay = 15L, covariateValue = 1),
+    timeVaryingCovariateRef = data.frame(covariateId = 1950, covariateName = "Onset", analysisId = 950, conceptId = NA_real_, transform = "everSinceIndex", isBinary = "Y", source = "custom"),
+    timeVaryingAnalysisRef = data.frame(analysisId = 950, analysisName = "CustomTimeVarying", domainId = "Custom", startDay = 0, endDay = 15, isBinary = "Y", missingMeansZero = "Y")
+  )))
+  on.exit(close(data))
+  counts <- stats::rmultinom(2, 60, rep(1, 60))
+  personSeqIds <- sort(unique(dplyr::pull(data$cohorts, personSeqId)))
+  resampled <- .resampleCloneCensorWeightData(data, personSeqIds, counts[, 1])
+  # Each onset row once per copy of its person:
+  onsetPersons <- tables$cohorts$personSeqId[match(onset, tables$cohorts$rowId)]
+  expect_equal(nrow(dplyr::collect(resampled$timeVaryingCovariates)), sum(counts[match(onsetPersons, personSeqIds), 1]))
+  expect_true(.checkTimeVaryingCovariates(resampled))
+  expect_equal(dplyr::collect(resampled$timeVaryingCovariateRef), dplyr::collect(data$timeVaryingCovariateRef))
+  expect_equal(attr(resampled, "metaData")$timeVaryingCovariates, metaData$timeVaryingCovariates)
+  close(resampled)
+
+  # The hazard model for both strategies, which with time-varying covariates needs graceRegime =
+  # "naturalGrace" (a fixed prior variance, no warm start):
+  settings <- reweightSettings()
+  args <- settings$fitCensoringModelsArgs
+  args$graceRegime <- "naturalGrace"
+  args$useTimeVaryingCovariates <- TRUE
+  args$penalizeCustomTimeVaryingCovariates <- FALSE
+  args$maxPieceInflation <- 1.5
+  args$pieceInflationAction <- "reduceSample"
+  copy <- suppressMessages(.runBootstrapReplicates(data, replicateSetup(data, settings, "copy"), counts, threads = 1))
+  reweight <- suppressMessages(.runBootstrapReplicates(data, replicateSetup(data, settings, "reweight"), counts, threads = 1))
+  expect_equal(dim(replicateEstimates(copy)), c(2L, 3L))
+  expect_true(all(is.finite(replicateEstimates(copy))))
+  expect_equal(replicateEstimates(reweight), replicateEstimates(copy), tolerance = 1e-6)
+})
+
 test_that("A refit starts its fixed coefficients at 0, whatever its warm start", {
   outcomes <- data.frame(rowId = 1:8, y = c(0, 1, 0, 1, 1, 0, 1, 0))
   covariates <- data.frame(rowId = rep(1:8, 2), covariateId = rep(c(1, 2), each = 8), covariateValue = c(1, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 0, 1, 1))

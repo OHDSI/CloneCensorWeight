@@ -53,6 +53,16 @@
 #' person's earliest death date in the CDM `death` table (`NA` if none); it is not restricted to the
 #' observation period. Covariates are constructed by FeatureExtraction at the index date.
 #'
+#' With `timeVaryingCovariateSettings` (see [createTimeVaryingCovariateSettings()]), the time-varying
+#' covariates are also extracted, from the records in the index observation period up to day `endDay -
+#' lagDays`, and stored as intervals (see [CloneCensorWeightData]). The numbers of rows fetched, events
+#' and intervals per analysis, and of the days on which a value changes per index date, are reported in a
+#' message and kept in `metaData$timeVaryingCovariates$counts`. A warning is given when the concepts of a
+#' covariate of [createTimeVaryingCovariate()] (with their descendants when requested) include a concept
+#' excluded from the baseline covariates (`excludedCovariateConceptIds` of `covariateSettings`, which
+#' [runCcwAnalyses()] fills with the treatments' concepts): such a covariate can encode the treatment
+#' itself. The extraction stops when a time-varying analysis ID is also a baseline analysis ID.
+#'
 #' All cohorts must be in tables with the format of the CDM `cohort` table: `cohort_definition_id`,
 #' `subject_id`, `cohort_start_date`, and `cohort_end_date`.
 #'
@@ -261,6 +271,23 @@ getDbCloneCensorWeightData <- function(connectionDetails = NULL,
     rowIdField = "row_id",
     covariateSettings = covariateSettings
   )
+  timeVaryingSettings <- args$timeVaryingCovariateSettings
+  if (!is.null(timeVaryingSettings)) {
+    message("Constructing time-varying covariates")
+    temporalCovariateData <- .getDbTimeVaryingCovariateData(
+      connection = connection,
+      tempEmulationSchema = tempEmulationSchema,
+      cdmDatabaseSchema = cdmDatabaseSchema,
+      cdmVersion = cdmVersion,
+      exposureDatabaseSchema = exposureDatabaseSchema,
+      exposureTable = exposureTable,
+      cohortTable = cohortTable,
+      settings = timeVaryingSettings,
+      covariateSettings = covariateSettings,
+      data = data
+    )
+    on.exit(for (covariateData in temporalCovariateData) close(covariateData), add = TRUE)
+  }
 
   message("Fetching cohorts, treatments, and outcomes from server")
   start <- Sys.time()
@@ -300,7 +327,8 @@ getDbCloneCensorWeightData <- function(connectionDetails = NULL,
     sqlFilename = "RemoveCohortTempTables.sql",
     dbms = dbms,
     tempEmulationSchema = tempEmulationSchema,
-    sampled = sampled
+    sampled = sampled,
+    time_varying = length(timeVaryingSettings$covariates) > 0
   )
   DatabaseConnector::executeSql(connection, sql, progressBar = FALSE, reportOverallTime = FALSE)
 
@@ -310,6 +338,15 @@ getDbCloneCensorWeightData <- function(connectionDetails = NULL,
   .castAndromedaTable(data, "covariates", .covariatesColumns)
   .castAndromedaTable(data, "covariateRef", .covariateRefColumns, nullable = setdiff(names(.covariateRefColumns), "covariateId"))
   .castAndromedaTable(data, "analysisRef", .analysisRefColumns, nullable = setdiff(names(.analysisRefColumns), "analysisId"))
+  if (!is.null(timeVaryingSettings)) {
+    timeVaryingMetaData <- tryCatch(
+      .buildTimeVaryingCovariates(data, timeVaryingSettings, temporalCovariateData),
+      error = function(e) {
+        close(data)
+        stop(conditionMessage(e), call. = FALSE)
+      }
+    )
+  }
 
   populationCounts <- .andromedaSql(data, "SELECT COUNT(DISTINCT personSeqId) AS persons, COUNT(*) AS exposures FROM cohorts;")
   if (sampled) {
@@ -331,6 +368,9 @@ getDbCloneCensorWeightData <- function(connectionDetails = NULL,
     populationSize = as.numeric(populationCounts$exposures),
     attrition = attrition
   )
+  if (!is.null(timeVaryingSettings)) {
+    metaData$timeVaryingCovariates <- timeVaryingMetaData
+  }
   covariateMetaData <- attr(data, "metaData")
   attr(data, "metaData") <- c(covariateMetaData[setdiff(names(covariateMetaData), names(metaData))], metaData)
   class(data) <- "CloneCensorWeightData"

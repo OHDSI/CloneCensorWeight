@@ -30,9 +30,25 @@
 #'   overlapping the prior-use lookback window and follow-up.
 #' - `covariates`, `covariateRef`, `analysisRef`: baseline covariates in FeatureExtraction format.
 #'
+#' Data with time-varying covariates (`timeVaryingCovariateSettings` of
+#' [createGetDbCloneCensorWeightDataArgs()]) also have these tables, which the baseline tables do not
+#' include:
+#'
+#' - `timeVaryingCovariates`: `rowId`, `covariateId`, `startDay`, `endDay`, `covariateValue`. The value of
+#'   covariate `covariateId` on days `startDay..endDay` (since the row's index date, lag applied) is
+#'   `covariateValue`, and 0 on days without a row. The rows of one `rowId` and `covariateId` do not
+#'   overlap, and `0 <= startDay <= endDay <=` the `endDay` of the settings.
+#' - `timeVaryingCovariateRef`: `covariateId`, `covariateName`, `analysisId`, `conceptId`, `transform`
+#'   (see [createTimeVaryingCovariate()]), `isBinary` (`"Y"` or `"N"`), and `source`
+#'   (`"featureExtraction"`, `"custom"` or `"simulation"`).
+#' - `timeVaryingAnalysisRef`: the columns of `analysisRef`, one row per analysis of the time-varying
+#'   covariates.
+#'
 #' All days are relative to the index date (`cohortStartDate`, day 0). The `metaData` attribute is a
 #' list with at least `targetId`, `treatmentIds` (named by role: `treatment` and optionally
-#' `comparatorTreatment`), `outcomeIds`, `populationSize`, and `attrition`.
+#' `comparatorTreatment`), `outcomeIds`, `populationSize`, and `attrition`; with time-varying covariates,
+#' also `timeVaryingCovariates`, a list with `endDay` and `lagDays` of the settings (and, when extracted,
+#' `counts`).
 #'
 #' A `CloneCensorWeightData` is created using `getDbCloneCensorWeightData()` or
 #' [createCloneCensorWeightData()], can only be saved using [saveCloneCensorWeightData()], and loaded
@@ -99,6 +115,27 @@ setClass("CloneCensorWeightData", contains = "CohortMethodData")
 
 .attritionColumns <- c("description", "targetPersons", "comparatorPersons", "targetExposures", "comparatorExposures")
 
+# The optional tables of data with time-varying covariates:
+.timeVaryingCovariatesColumns <- c(
+  rowId = "integer",
+  covariateId = "numeric",
+  startDay = "integer",
+  endDay = "integer",
+  covariateValue = "numeric"
+)
+
+.timeVaryingCovariateRefColumns <- c(
+  covariateId = "numeric",
+  covariateName = "character",
+  analysisId = "numeric",
+  conceptId = "numeric",
+  transform = "character",
+  isBinary = "character",
+  source = "character"
+)
+
+.timeVaryingCovariateSources <- c("featureExtraction", "custom", "simulation")
+
 .prepareTable <- function(table, columnTypes, tableName, nullable = character(0)) {
   if (is.null(table) || ncol(table) == 0) {
     table <- .createEmptyTable(columnTypes)
@@ -131,7 +168,18 @@ setClass("CloneCensorWeightData", contains = "CohortMethodData")
 #'                     `treatmentIds` (cohort IDs named by role: `treatment` and optionally
 #'                     `comparatorTreatment`).
 #'                     `populationSize` is set to the number of rows of `cohorts`; `outcomeIds` and
-#'                     `attrition` are created if absent.
+#'                     `attrition` are created if absent. With time-varying covariates it must also
+#'                     contain `timeVaryingCovariates`, a list with `endDay` (the last day of the
+#'                     values) and `lagDays` (see [createTimeVaryingCovariateSettings()]).
+#' @param timeVaryingCovariates   A data frame with columns `rowId`, `covariateId`, `startDay`, `endDay`,
+#'                     and `covariateValue` (see [CloneCensorWeightData]), or `NULL` (the default) for
+#'                     data without time-varying covariates. The rows of one `rowId` and `covariateId`
+#'                     must not overlap, and `0 <= startDay <= endDay <= metaData$timeVaryingCovariates$endDay`.
+#' @param timeVaryingCovariateRef A data frame with columns `covariateId`, `covariateName`, `analysisId`,
+#'                     `conceptId`, `transform`, `isBinary`, and `source`, with a row for every
+#'                     covariate of `timeVaryingCovariates`. Required with `timeVaryingCovariates`.
+#' @param timeVaryingAnalysisRef  A data frame with the columns of `analysisRef`, one row per analysis of
+#'                     `timeVaryingCovariateRef`. Required with `timeVaryingCovariates`.
 #'
 #' @return
 #' An object of type [CloneCensorWeightData].
@@ -165,7 +213,10 @@ createCloneCensorWeightData <- function(cohorts,
                                         covariates = NULL,
                                         covariateRef = NULL,
                                         analysisRef = NULL,
-                                        metaData) {
+                                        metaData,
+                                        timeVaryingCovariates = NULL,
+                                        timeVaryingCovariateRef = NULL,
+                                        timeVaryingAnalysisRef = NULL) {
   errorMessages <- checkmate::makeAssertCollection()
   checkmate::assertDataFrame(cohorts, add = errorMessages)
   checkmate::assertDataFrame(outcomes, null.ok = TRUE, add = errorMessages)
@@ -173,6 +224,10 @@ createCloneCensorWeightData <- function(cohorts,
   checkmate::assertDataFrame(covariates, null.ok = TRUE, add = errorMessages)
   checkmate::assertDataFrame(covariateRef, null.ok = TRUE, add = errorMessages)
   checkmate::assertDataFrame(analysisRef, null.ok = TRUE, add = errorMessages)
+  hasTimeVarying <- !is.null(timeVaryingCovariates)
+  checkmate::assertDataFrame(timeVaryingCovariates, null.ok = TRUE, add = errorMessages)
+  checkmate::assertDataFrame(timeVaryingCovariateRef, null.ok = !hasTimeVarying, add = errorMessages)
+  checkmate::assertDataFrame(timeVaryingAnalysisRef, null.ok = !hasTimeVarying, add = errorMessages)
   checkmate::assertList(metaData, add = errorMessages)
   checkmate::assertNumber(metaData$targetId, .var.name = "metaData$targetId", add = errorMessages)
   checkmate::assertNumeric(metaData$treatmentIds,
@@ -185,6 +240,13 @@ createCloneCensorWeightData <- function(cohorts,
   checkmate::assertDataFrame(metaData$attrition, null.ok = TRUE, .var.name = "metaData$attrition", add = errorMessages)
   if (!is.null(metaData$attrition)) {
     checkmate::assertNames(colnames(metaData$attrition), must.include = .attritionColumns, .var.name = "metaData$attrition", add = errorMessages)
+  }
+  if (hasTimeVarying) {
+    checkmate::assertList(metaData$timeVaryingCovariates, .var.name = "metaData$timeVaryingCovariates", add = errorMessages)
+    checkmate::assertInt(metaData$timeVaryingCovariates$endDay, lower = 1, .var.name = "metaData$timeVaryingCovariates$endDay", add = errorMessages)
+    checkmate::assertInt(metaData$timeVaryingCovariates$lagDays, lower = 0, .var.name = "metaData$timeVaryingCovariates$lagDays", add = errorMessages)
+  } else if (!is.null(timeVaryingCovariateRef) || !is.null(timeVaryingAnalysisRef) || !is.null(metaData$timeVaryingCovariates)) {
+    errorMessages$push("timeVaryingCovariateRef, timeVaryingAnalysisRef and metaData$timeVaryingCovariates are only for data with timeVaryingCovariates")
   }
   checkmate::reportAssertions(collection = errorMessages)
 
@@ -207,6 +269,15 @@ createCloneCensorWeightData <- function(cohorts,
   analysisRef <- .prepareTable(analysisRef, .analysisRefColumns, "analysisRef",
     nullable = setdiff(names(.analysisRefColumns), "analysisId")
   )
+  if (hasTimeVarying) {
+    timeVaryingCovariates <- .prepareTable(timeVaryingCovariates, .timeVaryingCovariatesColumns, "timeVaryingCovariates")
+    timeVaryingCovariateRef <- .prepareTable(timeVaryingCovariateRef, .timeVaryingCovariateRefColumns, "timeVaryingCovariateRef",
+      nullable = c("covariateName", "conceptId")
+    )
+    timeVaryingAnalysisRef <- .prepareTable(timeVaryingAnalysisRef, .analysisRefColumns, "timeVaryingAnalysisRef",
+      nullable = setdiff(names(.analysisRefColumns), "analysisId")
+    )
+  }
 
   metaData$populationSize <- nrow(cohorts)
   if (is.null(metaData$outcomeIds)) {
@@ -233,7 +304,84 @@ createCloneCensorWeightData <- function(cohorts,
   attr(data, "metaData") <- metaData
   class(data) <- "CloneCensorWeightData"
   attr(class(data), "package") <- "CloneCensorWeight"
+  if (hasTimeVarying) {
+    data$timeVaryingCovariates <- timeVaryingCovariates
+    data$timeVaryingCovariateRef <- timeVaryingCovariateRef
+    data$timeVaryingAnalysisRef <- timeVaryingAnalysisRef
+    tryCatch(.checkTimeVaryingCovariates(data), error = function(e) {
+      close(data)
+      stop(conditionMessage(e), call. = FALSE)
+    })
+  }
   return(data)
+}
+
+# Checks the time-varying covariate tables of `data` (see CloneCensorWeightData-class), in DuckDB: their
+# columns and types, NA values, the reference rows of every covariate, the IDs (disjoint from those of
+# the baseline covariates, so the models can hold both), the days, rowIds in `cohorts`, and that the rows
+# of one rowId and covariate do not overlap. One query for the values (.checkColumns() on a table runs
+# one per column).
+.checkTimeVaryingCovariates <- function(data) {
+  missingTables <- setdiff(c("timeVaryingCovariates", "timeVaryingCovariateRef", "timeVaryingAnalysisRef"), names(data))
+  if (length(missingTables) > 0) {
+    stop(sprintf("Data with time-varying covariates must contain table(s) %s", paste(missingTables, collapse = ", ")))
+  }
+  endDay <- attr(data, "metaData")$timeVaryingCovariates$endDay
+  if (!checkmate::testInt(endDay, lower = 1)) {
+    stop("Data with time-varying covariates must have metaData$timeVaryingCovariates$endDay")
+  }
+  # The columns and types, from the tables' zero-row prototypes:
+  .checkColumns(.andromedaSql(data, "SELECT * FROM timeVaryingCovariates LIMIT 0;"), .timeVaryingCovariatesColumns, "timeVaryingCovariates")
+  .checkColumns(.andromedaSql(data, "SELECT * FROM timeVaryingCovariateRef LIMIT 0;"), .timeVaryingCovariateRefColumns, "timeVaryingCovariateRef")
+  .checkColumns(.andromedaSql(data, "SELECT * FROM timeVaryingAnalysisRef LIMIT 0;"), .analysisRefColumns, "timeVaryingAnalysisRef")
+  counts <- .andromedaSql(data, sprintf("
+    SELECT
+      (SELECT COUNT(*) FROM timeVaryingCovariates
+        WHERE rowId IS NULL OR covariateId IS NULL OR startDay IS NULL OR endDay IS NULL OR covariateValue IS NULL) +
+      (SELECT COUNT(*) FROM timeVaryingCovariateRef
+        WHERE covariateId IS NULL OR analysisId IS NULL OR transform IS NULL OR isBinary IS NULL OR source IS NULL) +
+      (SELECT COUNT(*) FROM timeVaryingAnalysisRef WHERE analysisId IS NULL) AS missingValues,
+      (SELECT COUNT(*) - COUNT(DISTINCT covariateId) FROM timeVaryingCovariateRef) AS duplicatedRefs,
+      (SELECT COUNT(*) FROM timeVaryingCovariateRef
+        WHERE transform NOT IN (%s) OR isBinary NOT IN ('Y', 'N') OR source NOT IN (%s)) AS badRefs,
+      (SELECT COUNT(*) FROM timeVaryingCovariateRef
+        WHERE analysisId NOT IN (SELECT analysisId FROM timeVaryingAnalysisRef)) AS refsWithoutAnalysis,
+      (SELECT COUNT(*) FROM timeVaryingCovariateRef
+        WHERE covariateId IN (SELECT covariateId FROM covariateRef)) AS baselineIds,
+      (SELECT COUNT(*) FROM timeVaryingCovariates
+        WHERE covariateId NOT IN (SELECT covariateId FROM timeVaryingCovariateRef)) AS rowsWithoutRef,
+      (SELECT COUNT(*) FROM timeVaryingCovariates
+        WHERE startDay < 0 OR endDay < startDay OR endDay > %d) AS badDays,
+      (SELECT COUNT(*) FROM timeVaryingCovariates
+        WHERE rowId NOT IN (SELECT rowId FROM cohorts)) AS unknownRowIds,
+      (SELECT COUNT(*) FROM (
+        SELECT startDay,
+          LAG(endDay) OVER (PARTITION BY rowId, covariateId ORDER BY startDay) AS previousEndDay
+        FROM timeVaryingCovariates
+      ) WHERE startDay <= previousEndDay) AS overlaps;",
+    paste(sprintf("'%s'", .timeVaryingTransforms), collapse = ", "),
+    paste(sprintf("'%s'", .timeVaryingCovariateSources), collapse = ", "),
+    as.integer(endDay)
+  ))
+  problems <- c(
+    missingValues = "rows with NA in a column that must not have them (all columns of timeVaryingCovariates; those of timeVaryingCovariateRef except covariateName and conceptId; analysisId of timeVaryingAnalysisRef)",
+    duplicatedRefs = "repeated covariateIds in timeVaryingCovariateRef",
+    badRefs = sprintf(
+      "rows of timeVaryingCovariateRef with a transform not in %s, an isBinary not \"Y\" or \"N\", or a source not in %s",
+      paste(.timeVaryingTransforms, collapse = ", "), paste(.timeVaryingCovariateSources, collapse = ", ")
+    ),
+    refsWithoutAnalysis = "rows of timeVaryingCovariateRef whose analysisId is not in timeVaryingAnalysisRef",
+    baselineIds = "covariateIds of timeVaryingCovariateRef that are also baseline covariateIds (covariateRef)",
+    rowsWithoutRef = "rows of timeVaryingCovariates whose covariateId is not in timeVaryingCovariateRef",
+    badDays = sprintf("rows of timeVaryingCovariates without 0 <= startDay <= endDay <= %d (metaData$timeVaryingCovariates$endDay)", as.integer(endDay)),
+    unknownRowIds = "rows of timeVaryingCovariates whose rowId is not in cohorts",
+    overlaps = "rows of timeVaryingCovariates that overlap an earlier row of the same rowId and covariateId"
+  )
+  counts <- vapply(names(problems), function(name) as.numeric(counts[[name]]), numeric(1))
+  if (any(counts > 0)) {
+    stop(paste(sprintf("%.0f %s", counts[counts > 0], problems[counts > 0]), collapse = "; "))
+  }
+  invisible(TRUE)
 }
 
 #' Save the clone-censor-weight data to file
@@ -390,6 +538,20 @@ setMethod("summary", "CloneCensorWeightData", function(object) {
     covariateCount = as.numeric(.andromedaSql(object, "SELECT COUNT(*) AS n FROM covariateRef;")$n),
     covariateValueCount = as.numeric(.andromedaSql(object, "SELECT COUNT(*) AS n FROM covariates;")$n)
   )
+  if ("timeVaryingCovariates" %in% names(object)) {
+    counts <- .andromedaSql(object, "
+      SELECT (SELECT COUNT(*) FROM timeVaryingCovariateRef) AS covariates,
+        COUNT(*) AS intervals,
+        COUNT(DISTINCT rowId) AS indexDates
+      FROM timeVaryingCovariates;")
+    result$timeVaryingCovariates <- list(
+      endDay = metaData$timeVaryingCovariates$endDay,
+      lagDays = metaData$timeVaryingCovariates$lagDays,
+      covariateCount = as.numeric(counts$covariates),
+      intervalCount = as.numeric(counts$intervals),
+      indexDates = as.numeric(counts$indexDates)
+    )
+  }
   class(result) <- "summary.CloneCensorWeightData"
   return(result)
 })
@@ -426,5 +588,14 @@ print.summary.CloneCensorWeightData <- function(x, ...) {
   message("Covariates:")
   message(paste("Number of covariates:", x$covariateCount))
   message(paste("Number of non-zero covariate values:", x$covariateValueCount))
+  if (!is.null(x$timeVaryingCovariates)) {
+    message("")
+    message(sprintf("Time-varying covariates (through day %s, lag %s days):", x$timeVaryingCovariates$endDay, x$timeVaryingCovariates$lagDays))
+    message(paste("Number of covariates:", x$timeVaryingCovariates$covariateCount))
+    message(sprintf(
+      "Number of intervals: %s, of %s index dates",
+      x$timeVaryingCovariates$intervalCount, x$timeVaryingCovariates$indexDates
+    ))
+  }
   invisible(x)
 }

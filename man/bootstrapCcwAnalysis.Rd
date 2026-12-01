@@ -108,9 +108,10 @@ models are refit with the counts as case weights, on the Cyclops data of the ful
 are computed from them, and the outcome model is fit with each clone's weight times its person's
 count. With \code{bootstrapArgs$warmStart = TRUE} (the default) the refits start from the coefficients
 of the full-data censoring models.
-\item \code{"copy"}: a new \link{CloneCensorWeightData} holds each drawn person as many times as drawn, every copy
-with its own row IDs and \code{personSeqId}, so copies are distinct persons in every step of the
-analysis, which is repeated from the study population on.
+\item \code{"copy"}: a new \link{CloneCensorWeightData} holds each drawn person as many times as drawn (with the
+outcomes, treatments, covariates and time-varying covariates of its rows), every copy with its own
+row IDs and \code{personSeqId}, so copies are distinct persons in every step of the analysis, which is
+repeated from the study population on.
 }
 
 Every step of the reweight bootstrap counts a person as many times as its copies would count, so the

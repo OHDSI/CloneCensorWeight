@@ -16,9 +16,13 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+With time_varying, also drops the temp tables of the custom time-varying
+covariates (CreateTimeVaryingCovariateEvents.sql).
 ************************************************************************/
 
 {DEFAULT @sampled = FALSE}
+{DEFAULT @time_varying = FALSE}
 
 TRUNCATE TABLE #ccw_cohort;
 
@@ -28,4 +32,22 @@ DROP TABLE #ccw_cohort;
 TRUNCATE TABLE #ccw_sample;
 
 DROP TABLE #ccw_sample;
+}
+
+{@time_varying} ? {
+TRUNCATE TABLE #ccw_tvc_spec_concept;
+
+DROP TABLE #ccw_tvc_spec_concept;
+
+TRUNCATE TABLE #ccw_tvc_spec;
+
+DROP TABLE #ccw_tvc_spec;
+
+TRUNCATE TABLE #ccw_tvc_concept;
+
+DROP TABLE #ccw_tvc_concept;
+
+TRUNCATE TABLE #ccw_tvc_event;
+
+DROP TABLE #ccw_tvc_event;
 }

@@ -169,6 +169,50 @@ test_that("The module settings are formals of runCcwAnalyses and convert in both
   )
 })
 
+test_that("Settings with time-varying covariates of both sources convert in both stored forms (plan T14)", {
+  timeVaryingCovariateSettings <- createTimeVaryingCovariateSettings(
+    covariates = list(
+      createTimeVaryingCovariate(1, "Heart failure", domain = "condition", conceptIds = 316139),
+      createTimeVaryingCovariate(2, "Heart rate below 60", domain = "measurement", conceptIds = 3027018, transform = "lastValueInRange", valueRange = c(-Inf, 60))
+    ),
+    temporalCovariateSettings = FeatureExtraction::createTemporalSequenceCovariateSettings(
+      useConditionEraStart = TRUE,
+      timePart = "day",
+      timeInterval = 1,
+      sequenceStartDay = 0,
+      sequenceEndDay = 90,
+      includedCovariateConceptIds = 316139
+    ),
+    endDay = 90
+  )
+  specifications <- createCcwAnalysesSpecifications(
+    ccwAnalysisList = list(createCcwAnalysis(
+      analysisId = 1,
+      getDbCloneCensorWeightDataArgs = createGetDbCloneCensorWeightDataArgs(timeVaryingCovariateSettings = timeVaryingCovariateSettings),
+      createStudyPopulationArgs = CohortMethod::createCreateStudyPopulationArgs(riskWindowEnd = 365),
+      createClonesArgs = createCreateClonesArgs(strategies = list(
+        createTreatmentStrategy(1, "Initiate within 7 days", "initiateWithin", graceEnd = 7),
+        createTreatmentStrategy(2, "Do not initiate within 7 days", "notInitiateWithin", graceEnd = 7)
+      )),
+      fitCensoringModelsArgs = createFitCensoringModelsArgs(graceRegime = "naturalGrace", useTimeVaryingCovariates = TRUE, maxPieceInflation = Inf),
+      computeWeightsArgs = createComputeWeightsArgs(),
+      # Bounds that ParallelLogger's 4 decimals keep:
+      fitOutcomeModelArgs = createFitOutcomeModelArgs(profileBounds = c(-2, 2))
+    )),
+    targetTreatmentOutcomesList = list(createTargetTreatmentOutcomes(4, 1, 2, outcomes = list(CohortMethod::createOutcome(3))))
+  )
+  inSession <- createModuleSettings(specifications)
+  expect_equal(convertUntypedListToCcwAnalysesSpecifications(inSession$ccwAnalysesSpecifications)$toList(), specifications$toList())
+  fromJson <- convertUntypedListToCcwAnalysesSpecifications(loadedFromJson(inSession)$ccwAnalysesSpecifications)
+  expect_equal(fromJson$toList(), specifications$toList())
+  # The settings come back typed, with the infinite values:
+  timeVarying <- fromJson$ccwAnalysisList[[1]]$getDbCloneCensorWeightDataArgs$timeVaryingCovariateSettings
+  expect_s3_class(timeVarying, "TimeVaryingCovariateSettings")
+  expect_s3_class(timeVarying$covariates[[2]], "TimeVaryingCovariate")
+  expect_equal(timeVarying$covariates[[2]]$valueRange, c(-Inf, 60))
+  expect_equal(fromJson$ccwAnalysisList[[1]]$fitCensoringModelsArgs$maxPieceInflation, Inf)
+})
+
 # Eunomia ------------------------------------------------------------------------------------------------
 
 skip_on_cran()

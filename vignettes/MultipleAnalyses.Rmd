@@ -270,6 +270,45 @@ ccwAnalysisList <- list(
 
 A convenient way to save `ccwAnalysisList` to file is by using the `saveCcwAnalysisList()` function, and we can load it again using the `loadCcwAnalysisList()` function.
 
+## Analyses with and without time-varying covariates
+
+To see what time-varying covariates change (see the `SingleStudy` vignette), two analyses can differ only in `useTimeVaryingCovariates`. Both use the same extraction settings, which include the time-varying covariates, so `runCcwAnalyses()` extracts the data once for both. Both set `graceRegime`, so that they differ in the covariates only. (With `graceRegime = "naturalGrace"` all their censoring models differ, since the binary model on day 7 also uses the covariates; with `"binaryAtG"` the binary models keep the baseline covariates and are fit once for both.)
+
+```{r eval=FALSE}
+getDbArgsTimeVarying <- createGetDbCloneCensorWeightDataArgs(
+  washoutPeriod = 365,
+  firstOnly = TRUE,
+  priorUseLookback = 99999,
+  removeSubjectsWithPriorTreatment = TRUE,
+  covariateSettings = covariateSettings,
+  timeVaryingCovariateSettings = createTimeVaryingCovariateSettings(
+    covariates = list(createTimeVaryingCovariate(1, "Heart failure", domain = "condition", conceptIds = 316139)),
+    endDay = 365
+  )
+)
+createTimeVaryingAnalysis <- function(analysisId, description, useTimeVaryingCovariates) {
+  createCcwAnalysis(
+    analysisId = analysisId,
+    description = description,
+    getDbCloneCensorWeightDataArgs = getDbArgsTimeVarying,
+    createStudyPopulationArgs = createStudyPopArgs,
+    createClonesArgs = createClonesArgsG7,
+    fitCensoringModelsArgs = createFitCensoringModelsArgs(
+      graceRegime = "naturalGrace",
+      useTimeVaryingCovariates = useTimeVaryingCovariates
+    ),
+    computeWeightsArgs = computeWeightsArgs,
+    fitOutcomeModelArgs = fitOutcomeModelArgsKm
+  )
+}
+timeVaryingAnalysisList <- list(
+  createTimeVaryingAnalysis(7, "Grace period 7 days, day-0 covariates", FALSE),
+  createTimeVaryingAnalysis(8, "Grace period 7 days, time-varying covariates", TRUE)
+)
+```
+
+`runCcwAnalyses()` then also computes, once per censoring-model file, the balance of the time-varying covariates across each day's censoring decision (`computeTimeVaryingBalance()`), which `exportToCsv()` writes to `ccw_time_varying_balance` for both analyses.
+
 # Executing multiple analyses
 
 We can now run the analyses against the hypotheses of interest using the `runCcwAnalyses()` function. This function will run all specified analyses against all hypotheses of interest, meaning that the total number of outcome models is `length(ccwAnalysisList) * ` the number of outcomes, here `r runSummary$analyses` × `r runSummary$outcomes` = `r runSummary$outcomeModels`.

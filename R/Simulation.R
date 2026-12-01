@@ -29,6 +29,11 @@
 # An outcome hazard path is described per person by (switchDay, startDay): on days k <= switchDay
 # the hazard is the untreated one; on days k > switchDay it is the treated one, with
 # s = k - startDay days since initiation (s >= 1).
+#
+# With a time-varying confounder (dgp "a" only), the latent processes are independent given X, A and
+# the confounder's onset day O. L(k) = 1(O < k) changes the initiation, outcome and death hazards from
+# day O + 1, and the treatment changes the onset hazard from day A + 1. Each hazard is then piecewise
+# constant with at most three pieces, so the inversion stays exact (.piecewiseHazardEventDay()).
 
 .simulationSettingsFields <- c(
   "dgp", "nCovariates", "graceEnd", "maxDays", "binaryPrevalence", "initiationHazard", "outcomeHazard",
@@ -39,6 +44,15 @@
 .simulationTargetId <- 1
 .simulationTreatmentId <- 2
 .simulationOutcomeId <- 3
+# The time-varying confounder: analysis 3, covariate ID 1003 (outside the baseline IDs 1000 * j + 1 and
+# 1000 * j + 2).
+.simulationConfounderAnalysisId <- 3
+.simulationConfounderCovariateId <- 1003
+
+.timeVaryingConfounderFields <- c(
+  "onsetHazard", "onsetCoefficients", "initiationCoefficient", "outcomeCoefficient", "deathCoefficient",
+  "treatmentCoefficient"
+)
 
 # -log(1 - p), the daily increment of the cumulative hazard for a daily probability p. abs() makes it
 # +0 when p = 0 (-log1p(-0) is -0, and e / -0 would be -Inf).
@@ -70,7 +84,8 @@
 }
 
 # Linear predictors (logit of the daily hazard) for the untreated person. `initiationDay0` is that of
-# day 0, which equals `initiation` unless the settings have day-0 initiation parameters.
+# day 0, which equals `initiation` unless the settings have day-0 initiation parameters. With a
+# time-varying confounder, also `onset`, that of its onset (with L = 0 elsewhere).
 .linearPredictors <- function(x, settings) {
   linearPredictor <- function(hazard, coefficients) {
     return(stats::qlogis(hazard) + as.vector(x %*% coefficients))
@@ -83,12 +98,17 @@
       if (is.null(settings$initiationCoefficientsDay0)) settings$initiationCoefficients else settings$initiationCoefficientsDay0
     )
   }
-  return(list(
+  eta <- list(
     initiation = initiation,
     initiationDay0 = initiationDay0,
     outcome = linearPredictor(settings$outcomeHazard, settings$outcomeCoefficients),
     death = linearPredictor(settings$deathHazard, settings$deathCoefficients)
-  ))
+  )
+  confounder <- settings$timeVaryingConfounder
+  if (!is.null(confounder)) {
+    eta$onset <- linearPredictor(confounder$onsetHazard, confounder$onsetCoefficients)
+  }
+  return(eta)
 }
 
 # Does the initiation hazard of day 0 have its own parameters?
@@ -279,6 +299,183 @@
   return(path)
 }
 
+# Time-varying confounder -------------------------------------------------------------------------
+
+# The confounder settings with the fields that were not given at their defaults (0; 0 for every
+# covariate for onsetCoefficients).
+.completeTimeVaryingConfounder <- function(confounder, nCovariates) {
+  if (!is.list(confounder)) {
+    return(confounder)
+  }
+  defaults <- list(
+    onsetCoefficients = rep(0, nCovariates),
+    initiationCoefficient = 0,
+    outcomeCoefficient = 0,
+    deathCoefficient = 0,
+    treatmentCoefficient = 0
+  )
+  for (name in names(defaults)) {
+    if (is.null(confounder[[name]])) {
+      confounder[[name]] <- defaults[[name]]
+    }
+  }
+  return(confounder)
+}
+
+# The daily cumulative hazards with the confounder, computed once per person: initiation (after day 0
+# with L = 0 and L = 1; on day 0, with day-0 initiation parameters), onset (untreated and treated),
+# outcome (untreated or treated, with L = 0 or L = 1) and death (L = 0 or L = 1).
+.confounderRates <- function(eta, settings) {
+  confounder <- settings$timeVaryingConfounder
+  return(list(
+    initiation = .dailyCumulativeHazard(eta$initiation),
+    initiationWithL = .dailyCumulativeHazard(eta$initiation + confounder$initiationCoefficient),
+    initiationDay0 = if (.hasDay0Initiation(settings)) .dailyCumulativeHazard(eta$initiationDay0),
+    onset = .dailyCumulativeHazard(eta$onset),
+    onsetTreated = .dailyCumulativeHazard(eta$onset + confounder$treatmentCoefficient),
+    outcome = .dailyCumulativeHazard(eta$outcome),
+    outcomeTreated = .dailyCumulativeHazard(eta$outcome + settings$treatmentEffect),
+    outcomeWithL = .dailyCumulativeHazard(eta$outcome + confounder$outcomeCoefficient),
+    outcomeTreatedWithL = .dailyCumulativeHazard(eta$outcome + settings$treatmentEffect + confounder$outcomeCoefficient),
+    death = .dailyCumulativeHazard(eta$death),
+    deathWithL = .dailyCumulativeHazard(eta$death + confounder$deathCoefficient)
+  ))
+}
+
+# First day on which the cumulative hazard reaches `e`, for a daily hazard that is piecewise constant:
+# the daily cumulative hazard is rates[[j]] on days from[[j]] to from[[j + 1]] - 1, and the last rate
+# from the last of `from` on (from[[1]] is the first day that counts; the days are nondecreasing, Inf
+# for a piece that never starts, and a number is the same for everyone). Inf if after maxDays. Each
+# piece takes a few operations on whole vectors.
+.piecewiseHazardEventDay <- function(e, from, rates, maxDays) {
+  eventDay <- rep(Inf, length(e))
+  open <- rep(TRUE, length(e))
+  pieces <- length(rates)
+  for (j in seq_len(pieces)) {
+    end <- if (j < pieces) from[[j + 1]] else Inf
+    day <- from[[j]] - 1 + ceiling(e / rates[[j]])
+    # which() drops the NA of persons whose earlier piece had no end (`e` is NaN for them):
+    crossed <- which(open & day < end)
+    eventDay[crossed] <- day[crossed]
+    open[crossed] <- FALSE
+    if (j < pieces) {
+      # What is left of `e` after this piece:
+      e <- e - (end - from[[j]]) * rates[[j]]
+    }
+  }
+  eventDay[eventDay > maxDays] <- Inf
+  return(eventDay)
+}
+
+# The start day with the time-varying confounder when the natural initiation hazard applies from day
+# `from` on (0: the natural course; a later day: after a strategy kept the person from starting), Inf
+# if never (there is no maxDays). The onset day O and the start day depend on each other: L adds
+# `initiationCoefficient` to the logit of the initiation hazard from day O + 1, and a start on day A
+# adds `treatmentCoefficient` to that of the onset hazard from day A + 1. They are drawn as a race: the
+# onset day without treatment, O0, is the onset day if it is on or before the start day. So the start
+# day is the first day on which the initiation hazard with L = 0 through day O0 and with L = 1 after it
+# reaches `initiationE`: if a start with L = 0 comes on or before O0, the hazard after O0 does not
+# matter; otherwise the start is drawn after O0 with the rest of its exponential. The onset day then
+# follows from the start day (.confounderOnsetDay()).
+.confoundedStartDay <- function(from, initiationE, onsetE, rates, settings) {
+  untreatedOnsetDay <- .constantHazardEventDay(onsetE, rates$onset, Inf)
+  if (from == 0 && .hasDay0Initiation(settings)) {
+    # L(0) = 0, so day 0 has the day-0 hazard:
+    pieces <- list(rates$initiationDay0, rates$initiation, rates$initiationWithL)
+    return(.piecewiseHazardEventDay(initiationE, list(0, 1, untreatedOnsetDay + 1), pieces, Inf))
+  }
+  pieces <- list(rates$initiation, rates$initiationWithL)
+  return(.piecewiseHazardEventDay(initiationE, list(from, pmax(from, untreatedOnsetDay + 1)), pieces, Inf))
+}
+
+# The onset day of the confounder for a start on day `startDay` (Inf: never): the untreated onset
+# hazard through the start day and the treated one after it.
+.confounderOnsetDay <- function(onsetE, startDay, rates, maxDays) {
+  return(.piecewiseHazardEventDay(onsetE, list(0, startDay + 1), list(rates$onset, rates$onsetTreated), maxDays))
+}
+
+# The outcome day along an outcome hazard path of dgp "a" (treated from day switchDay + 1) with L from
+# day onsetDay + 1.
+.confoundedOutcomeDay <- function(outcomeE, rates, path, onsetDay, maxDays) {
+  treatedFirst <- which(path$switchDay <= onsetDay)
+  middleRate <- rates$outcomeWithL
+  middleRate[treatedFirst] <- rates$outcomeTreated[treatedFirst]
+  from <- list(0, pmin(path$switchDay, onsetDay) + 1, pmax(path$switchDay, onsetDay) + 1)
+  return(.piecewiseHazardEventDay(outcomeE, from, list(rates$outcome, middleRate, rates$outcomeTreatedWithL), maxDays))
+}
+
+# The death day with L from day onsetDay + 1.
+.confoundedDeathDay <- function(deathE, rates, onsetDay, maxDays) {
+  return(.piecewiseHazardEventDay(deathE, list(0, onsetDay + 1), list(rates$death, rates$deathWithL), maxDays))
+}
+
+# The natural course with the confounder, from the exponentials of the start, the outcome, death and
+# the onset: the start and onset days (Inf if after maxDays), then the outcome and death days.
+.confoundedEventDays <- function(initiationE, outcomeE, deathE, onsetE, eta, settings) {
+  maxDays <- settings$maxDays
+  rates <- .confounderRates(eta, settings)
+  startDay <- .confoundedStartDay(0, initiationE, onsetE, rates, settings)
+  onsetDay <- .confounderOnsetDay(onsetE, startDay, rates, maxDays)
+  startDay[startDay > maxDays] <- Inf
+  return(list(
+    startDay = startDay,
+    onsetDay = onsetDay,
+    outcomeDay = .confoundedOutcomeDay(outcomeE, rates, .regularPath(startDay, settings), onsetDay, maxDays),
+    deathDay = .confoundedDeathDay(deathE, rates, onsetDay, maxDays)
+  ))
+}
+
+# The start day under a strategy with the confounder (initiateWithin under the natural grace period
+# only), as in .strategyPath(): where the strategy keeps a person from starting, the natural initiation
+# hazard applies from the first day it allows, with `laterStartE` and the race of .confoundedStartDay().
+.confoundedStrategyStartDay <- function(strategy, naturalStartDay, laterStartE, onsetE, rates, settings) {
+  if (strategy$type == "neverInitiate") {
+    return(rep(Inf, length(naturalStartDay)))
+  }
+  if (strategy$type == "notInitiateWithin") {
+    graceEnd <- strategy$graceEnd
+    return(ifelse(naturalStartDay > graceEnd, naturalStartDay, .confoundedStartDay(graceEnd + 1, laterStartE, onsetE, rates, settings)))
+  }
+  graceStart <- strategy$graceStart
+  if (graceStart > 0) {
+    naturalStartDay <- ifelse(naturalStartDay >= graceStart, naturalStartDay, .confoundedStartDay(graceStart, laterStartE, onsetE, rates, settings))
+  }
+  return(pmin(naturalStartDay, strategy$graceEnd))
+}
+
+# The time-varying covariate tables of the confounder: L = 1 from the day after the onset to maxDays,
+# for onsets on or before the end of observation and before maxDays.
+.simulatedTimeVaryingCovariates <- function(onsetDay, daysToObsEnd, maxDays) {
+  idx <- which(onsetDay <= pmin(daysToObsEnd, maxDays - 1))
+  return(list(
+    timeVaryingCovariates = data.frame(
+      rowId = idx,
+      covariateId = rep(.simulationConfounderCovariateId, length(idx)),
+      startDay = onsetDay[idx] + 1,
+      endDay = rep(maxDays, length(idx)),
+      covariateValue = rep(1, length(idx))
+    ),
+    timeVaryingCovariateRef = data.frame(
+      covariateId = .simulationConfounderCovariateId,
+      covariateName = "Simulated time-varying confounder",
+      analysisId = .simulationConfounderAnalysisId,
+      conceptId = 0,
+      transform = "everSinceIndex",
+      isBinary = "Y",
+      source = "simulation"
+    ),
+    timeVaryingAnalysisRef = data.frame(
+      analysisId = .simulationConfounderAnalysisId,
+      analysisName = "SimulatedTimeVarying",
+      domainId = "Simulated",
+      startDay = 0,
+      endDay = maxDays,
+      isBinary = "Y",
+      missingMeansZero = "Y"
+    )
+  ))
+}
+
 #' Simulate clone-censor-weight data
 #'
 #' @description
@@ -330,6 +527,23 @@
 #' almost no compliant persons late in follow-up, and its weights are extreme or undefined (a
 #' positivity violation). For such strategies, use a lower `initiationHazard` or a shorter `maxDays`.
 #'
+#' With `timeVaryingConfounder` (DGP `"a"` only), the DGP also has a time-varying confounder L, which
+#' starts at 0 and becomes 1 the day after its onset: L(k) = 1 if the onset came before day k. The
+#' daily probability of the onset (for persons with L = 0) is, on the logit scale,
+#' `qlogis(onsetHazard) + X %*% onsetCoefficients`, plus `treatmentCoefficient` from the day after the
+#' start of the treatment. L adds `initiationCoefficient`, `outcomeCoefficient`, and `deathCoefficient`
+#' to the logits of the daily initiation, outcome, and death hazards. So the onset changes the start
+#' and the start can change the onset, each from the next day on; L confounds the start and the outcome
+#' after day 0, which baseline covariates cannot adjust for. The confounder is stored as a time-varying
+#' covariate (see [CloneCensorWeightData]) with covariate ID 1003 (analysis ID 3, transform
+#' `"everSinceIndex"`, source `"simulation"`): one row per person whose onset is on or before the end of
+#' observation and before `maxDays`, with value 1 from the day after the onset to `maxDays`, and
+#' `metaData$timeVaryingCovariates` is `list(endDay = maxDays, lagDays = 1)`. With the default `lagDays =
+#' 1` of [createTimeVaryingCovariateSettings()], an analysis thus sees L as the DGP uses it. Without
+#' `timeVaryingConfounder` (the default) the simulation draws no random numbers for it, so the data and
+#' `metaData$simulationSettings` are those of earlier versions; with it, the other random numbers of a
+#' `seed` are the same, and the onset is drawn after them.
+#'
 #' On one day, the outcome comes before death. The outcome, death, and the treatment start are
 #' recorded when they fall on or before the end of observation, which is the first of the observation
 #' end, death, and `maxDays`. Each person has one index date, one treatment era (from the start to the
@@ -365,11 +579,21 @@
 #'                               `NULL` for `initiationHazard`.
 #' @param initiationCoefficientsDay0 Log odds ratios of the initiation hazard of day 0 for the
 #'                               covariates, or `NULL` for `initiationCoefficients`.
+#' @param timeVaryingConfounder  `NULL` (the default) for no time-varying confounder, or a list with
+#'                               `onsetHazard` (required: the daily probability of the onset when X = 0
+#'                               and untreated, strictly between 0 and 1), `onsetCoefficients` (log odds
+#'                               ratios of the onset hazard for the covariates), `initiationCoefficient`,
+#'                               `outcomeCoefficient`, and `deathCoefficient` (log odds ratios of the
+#'                               daily initiation, outcome, and death hazards for L = 1), and
+#'                               `treatmentCoefficient` (log odds ratio of the onset hazard for being on
+#'                               the treatment); the coefficients not given are 0. Only with `dgp = "a"`
+#'                               (see details).
 #' @param seed                   The seed for the random number generator, or `NULL` to leave it as it
 #'                               is.
 #'
 #' @return
-#' An object of type [CloneCensorWeightData], with `metaData$simulationSettings`.
+#' An object of type [CloneCensorWeightData], with `metaData$simulationSettings`, and with
+#' `timeVaryingConfounder` the time-varying covariate tables.
 #'
 #' @examples
 #' data <- simulateCloneCensorWeightData(n = 1000, seed = 1)
@@ -394,6 +618,7 @@ simulateCloneCensorWeightData <- function(n = 5000,
                                           effectRampDays = 30,
                                           initiationHazardDay0 = NULL,
                                           initiationCoefficientsDay0 = NULL,
+                                          timeVaryingConfounder = NULL,
                                           seed = NULL) {
   errorMessages <- checkmate::makeAssertCollection()
   checkmate::assertCount(n, positive = TRUE, add = errorMessages)
@@ -418,6 +643,10 @@ simulateCloneCensorWeightData <- function(n = 5000,
     initiationHazardDay0 = initiationHazardDay0,
     initiationCoefficientsDay0 = initiationCoefficientsDay0
   )
+  if (!is.null(timeVaryingConfounder)) {
+    # Only when given, so that settings without it are those of earlier versions:
+    settings$timeVaryingConfounder <- .completeTimeVaryingConfounder(timeVaryingConfounder, nCovariates)
+  }
   .assertSimulationSettings(settings)
 
   if (!is.null(seed)) {
@@ -426,10 +655,22 @@ simulateCloneCensorWeightData <- function(n = 5000,
   x <- .simulateCovariates(n, settings)
   eta <- .linearPredictors(x, settings)
   maxDays <- settings$maxDays
-  startDay <- .initiationEventDay(stats::rexp(n), eta, settings, maxDays)
-  outcomeDay <- .outcomeEventDay(stats::rexp(n), eta$outcome, .regularPath(startDay, settings), settings)
-  deathDay <- .constantHazardEventDay(stats::rexp(n), .dailyCumulativeHazard(eta$death), maxDays)
+  initiationE <- stats::rexp(n)
+  outcomeE <- stats::rexp(n)
+  deathE <- stats::rexp(n)
   observationEndDay <- .constantHazardEventDay(stats::rexp(n), .hazardIncrement(settings$observationEndHazard), maxDays)
+  if (is.null(settings$timeVaryingConfounder)) {
+    startDay <- .initiationEventDay(initiationE, eta, settings, maxDays)
+    outcomeDay <- .outcomeEventDay(outcomeE, eta$outcome, .regularPath(startDay, settings), settings)
+    deathDay <- .constantHazardEventDay(deathE, .dailyCumulativeHazard(eta$death), maxDays)
+  } else {
+    # Drawn after the others, so that they are the draws of the same seed without the confounder:
+    onsetE <- stats::rexp(n)
+    days <- .confoundedEventDays(initiationE, outcomeE, deathE, onsetE, eta, settings)
+    startDay <- days$startDay
+    outcomeDay <- days$outcomeDay
+    deathDay <- days$deathDay
+  }
   daysToObsEnd <- pmin(observationEndDay, deathDay, maxDays)
 
   rowIds <- seq_len(n)
@@ -479,6 +720,17 @@ simulateCloneCensorWeightData <- function(n = 5000,
   )
   analysisRef <- analysisRef[analysisRef$analysisId %in% analysisIds, ]
 
+  metaData <- list(
+    targetId = .simulationTargetId,
+    treatmentIds = c(treatment = .simulationTreatmentId),
+    outcomeIds = .simulationOutcomeId,
+    simulationSettings = settings
+  )
+  timeVarying <- list()
+  if (!is.null(settings$timeVaryingConfounder)) {
+    timeVarying <- .simulatedTimeVaryingCovariates(days$onsetDay, daysToObsEnd, maxDays)
+    metaData$timeVaryingCovariates <- list(endDay = as.integer(maxDays), lagDays = 1L)
+  }
   return(createCloneCensorWeightData(
     cohorts = cohorts,
     outcomes = outcomes,
@@ -486,12 +738,10 @@ simulateCloneCensorWeightData <- function(n = 5000,
     covariates = covariates,
     covariateRef = covariateRef,
     analysisRef = analysisRef,
-    metaData = list(
-      targetId = .simulationTargetId,
-      treatmentIds = c(treatment = .simulationTreatmentId),
-      outcomeIds = .simulationOutcomeId,
-      simulationSettings = settings
-    )
+    metaData = metaData,
+    timeVaryingCovariates = timeVarying$timeVaryingCovariates,
+    timeVaryingCovariateRef = timeVarying$timeVaryingCovariateRef,
+    timeVaryingAnalysisRef = timeVarying$timeVaryingAnalysisRef
   ))
 }
 
@@ -527,6 +777,30 @@ simulateCloneCensorWeightData <- function(n = 5000,
     errorMessages$push("initiationHazardDay0 must be strictly between 0 and 1")
   }
   checkmate::assertNumeric(settings$initiationCoefficientsDay0, finite = TRUE, any.missing = FALSE, len = settings$nCovariates, null.ok = TRUE, .var.name = "initiationCoefficientsDay0", add = errorMessages)
+  # Optional as well (NULL: no time-varying confounder); its coefficients may be absent (0):
+  confounder <- settings$timeVaryingConfounder
+  if (!is.null(confounder)) {
+    checkmate::assertList(confounder, names = "unique", .var.name = "timeVaryingConfounder", add = errorMessages)
+    if (is.list(confounder)) {
+      checkmate::assertNames(names(confounder), subset.of = .timeVaryingConfounderFields, must.include = "onsetHazard", .var.name = "names(timeVaryingConfounder)", add = errorMessages)
+      checkmate::assertNumber(confounder$onsetHazard, lower = 0, upper = 1, .var.name = "timeVaryingConfounder$onsetHazard", add = errorMessages)
+      if (isTRUE(confounder$onsetHazard %in% c(0, 1))) {
+        errorMessages$push("timeVaryingConfounder$onsetHazard must be strictly between 0 and 1")
+      }
+      checkmate::assertNumeric(confounder$onsetCoefficients, finite = TRUE, any.missing = FALSE, len = settings$nCovariates, null.ok = TRUE, .var.name = "timeVaryingConfounder$onsetCoefficients", add = errorMessages)
+      for (name in c("initiationCoefficient", "outcomeCoefficient", "deathCoefficient", "treatmentCoefficient")) {
+        checkmate::assertNumber(confounder[[name]], finite = TRUE, null.ok = TRUE, .var.name = sprintf("timeVaryingConfounder$%s", name), add = errorMessages)
+      }
+    }
+    if (!identical(settings$dgp, "a")) {
+      # DGP "b" changes the outcome hazard every day of the effect's ramp, which the exact inversion with
+      # the confounder's change points does not cover:
+      errorMessages$push("timeVaryingConfounder is only supported with dgp = \"a\"")
+    }
+    if (isTRUE(settings$maxDays < 1)) {
+      errorMessages$push("timeVaryingConfounder needs maxDays >= 1")
+    }
+  }
   checkmate::reportAssertions(collection = errorMessages)
   invisible(settings)
 }
@@ -581,6 +855,17 @@ simulateCloneCensorWeightData <- function(n = 5000,
 #' strategies with G up to `graceEnd` do not depend on the day-0 parameters. Under DGP `"b"`, the
 #' `initiateWithin` truths depend on them under both grace regimes.
 #'
+#' With a time-varying confounder (`timeVaryingConfounder` of [simulateCloneCensorWeightData()]), each
+#' strategy is simulated in the same way along its own path: the confounder's onset follows the
+#' strategy's treatment path (its hazard changes the day after the start), the start days that a
+#' strategy leaves to the natural course depend on the confounder, and the outcome and death hazards
+#' depend on both. `graceRegime = "binaryAtG"` stops with an error then (when `strategies` has an
+#' `initiateWithin` strategy): it assigns start days drawn from those of persons with the same baseline
+#' covariates, which no rule applied day by day expresses once a confounder changes after day 0. With a
+#' confounder whose onset depends on the treatment (`treatmentCoefficient` not 0), the start day changes
+#' the onset and through it later hazards, so the invariances of DGP `"a"` above (the same truth under
+#' both regimes; truths that do not depend on the initiation process) do not hold.
+#'
 #' With `riskStart = 0` the risks count outcomes from day 0 (the index date), the estimands of analyses
 #' with `riskStart = 0`. An analysis with `riskStart = r > 0` (with CohortMethod's default removal of
 #' persons with the outcome before `riskStart`, and with the clones of persons who die before
@@ -591,7 +876,10 @@ simulateCloneCensorWeightData <- function(n = 5000,
 #' `1 - ((1 - hY(X)) (1 - hD(X)))^r`, with `hY` and `hD` the untreated daily outcome and death hazards.
 #' This holds when the treatment changes no hazard before day r under any strategy: always for
 #' `riskStart = 1`, and for `riskStart <= graceEnd + 1` under DGP `"a"`. Other values stop with an
-#' error.
+#' error. With a time-varying confounder, `p` is the share of the simulated persons with the outcome or
+#' death on days 0 to r - 1 when nobody starts (the hazards change with the confounder), and with
+#' `treatmentCoefficient` not 0 the treatment changes hazards from day 2 on (a start on day 0 changes the
+#' onset from day 1 on, which changes the other hazards from day 2 on), so `riskStart` is at most 2.
 #'
 #' @param settings    The simulation settings: `metaData$simulationSettings` of an object created by
 #'                    [simulateCloneCensorWeightData()].
@@ -645,12 +933,18 @@ computeTrueRisks <- function(settings,
   if (any(horizons < riskStart)) {
     stop("Horizons must be on or after riskStart")
   }
+  confounder <- .completeTimeVaryingConfounder(settings$timeVaryingConfounder, settings$nCovariates)
+  settings$timeVaryingConfounder <- confounder
   # Day of the first hazard the treatment can change, under any strategy:
   firstTreatedDay <- if (settings$dgp == "a") settings$graceEnd + 1 else 1
+  if (!is.null(confounder) && confounder$treatmentCoefficient != 0) {
+    # A start on day 0 changes the onset hazard from day 1, so the other hazards from day 2:
+    firstTreatedDay <- min(firstTreatedDay, 2)
+  }
   if (riskStart > firstTreatedDay) {
     stop(sprintf(
-      "riskStart = %d is not supported: the treatment can change hazards from day %d under DGP '%s', so persons at risk on day riskStart differ between strategies",
-      riskStart, firstTreatedDay, settings$dgp
+      "riskStart = %d is not supported: the treatment can change hazards from day %d under DGP '%s'%s, so persons at risk on day riskStart differ between strategies",
+      riskStart, firstTreatedDay, settings$dgp, if (is.null(confounder)) "" else " with the time-varying confounder"
     ))
   }
   for (strategy in strategies) {
@@ -659,6 +953,12 @@ computeTrueRisks <- function(settings,
     }
     if (strategy$treatment != "treatment") {
       stop("The simulation has only the 'treatment' role, but a strategy refers to '", strategy$treatment, "'")
+    }
+    if (!is.null(confounder) && graceRegime == "binaryAtG" && strategy$type == "initiateWithin") {
+      stop(
+        "graceRegime = \"binaryAtG\" is not supported with a time-varying confounder: it draws start days from those of ",
+        "persons with the same baseline covariates, which no day-by-day rule expresses. Use graceRegime = \"naturalGrace\""
+      )
     }
   }
 
@@ -672,23 +972,56 @@ computeTrueRisks <- function(settings,
   deathE <- stats::rexp(nTruth)
   laterStartE <- stats::rexp(nTruth)
   u <- stats::runif(nTruth)
+  if (!is.null(confounder)) {
+    # Drawn last, so that the others are the draws of the same seed without the confounder:
+    onsetE <- stats::rexp(nTruth)
+  }
 
   eta <- .linearPredictors(x, settings)
   maxDays <- settings$maxDays
-  naturalStartDay <- .initiationEventDay(initiationE, eta, settings, Inf)
+  if (is.null(confounder)) {
+    naturalStartDay <- .initiationEventDay(initiationE, eta, settings, Inf)
+  } else {
+    rates <- .confounderRates(eta, settings)
+    naturalStartDay <- .confoundedStartDay(0, initiationE, onsetE, rates, settings)
+  }
   deathDay <- .constantHazardEventDay(deathE, .dailyCumulativeHazard(eta$death), maxDays)
+  # With the confounder: the outcome and death days along the path of a strategy (the onset follows its
+  # treatment path; death is drawn along it only when L changes the death hazard).
+  confoundedEventDays <- function(strategy) {
+    startDay <- .confoundedStrategyStartDay(strategy, naturalStartDay, laterStartE, onsetE, rates, settings)
+    onsetDay <- .confounderOnsetDay(onsetE, startDay, rates, maxDays)
+    return(list(
+      outcomeDay = .confoundedOutcomeDay(outcomeE, rates, .regularPath(startDay, settings), onsetDay, maxDays),
+      deathDay = if (confounder$deathCoefficient != 0) .confoundedDeathDay(deathE, rates, onsetDay, maxDays) else deathDay
+    ))
+  }
 
   # Probability of the outcome or death on days 0..riskStart - 1 (untreated hazards):
   pBefore <- 0
   if (riskStart > 0) {
-    noEventDay <- (1 - stats::plogis(eta$outcome)) * (1 - stats::plogis(eta$death))
-    pBefore <- mean(1 - noEventDay^riskStart)
+    if (is.null(confounder)) {
+      noEventDay <- (1 - stats::plogis(eta$outcome)) * (1 - stats::plogis(eta$death))
+      pBefore <- mean(1 - noEventDay^riskStart)
+    } else {
+      # These hazards change with the confounder, so the share on the path without treatment (the
+      # treatment changes none of them before riskStart):
+      never <- confoundedEventDays(list(type = "neverInitiate"))
+      pBefore <- mean(pmin(never$outcomeDay, never$deathDay) < riskStart)
+    }
   }
   results <- list()
   for (i in seq_along(strategies)) {
-    path <- .strategyPath(strategies[[i]], graceRegime, naturalStartDay, laterStartE, u, eta, settings)
-    outcomeDay <- .outcomeEventDay(outcomeE, eta$outcome, path, settings)
-    outcomeDay <- outcomeDay[outcomeDay <= deathDay & is.finite(outcomeDay)]
+    if (is.null(confounder)) {
+      path <- .strategyPath(strategies[[i]], graceRegime, naturalStartDay, laterStartE, u, eta, settings)
+      outcomeDay <- .outcomeEventDay(outcomeE, eta$outcome, path, settings)
+      strategyDeathDay <- deathDay
+    } else {
+      days <- confoundedEventDays(strategies[[i]])
+      outcomeDay <- days$outcomeDay
+      strategyDeathDay <- days$deathDay
+    }
+    outcomeDay <- outcomeDay[outcomeDay <= strategyDeathDay & is.finite(outcomeDay)]
     risk <- cumsum(tabulate(outcomeDay + 1, nbins = maxDays + 1)) / nTruth
     riskBefore <- if (riskStart > 0) risk[riskStart] else 0
     results[[i]] <- tibble(

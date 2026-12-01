@@ -363,7 +363,9 @@ collectClones <- function(clones) {
 # numerator S-bar(e), where S is the product of 1 - expit(baseline + linear predictor) over the logistic
 # intervals ending on or before day e, or exp(-Lambda0(e + 1) exp(linear predictor)) for Cox (S(-1) = 1);
 # and, for notInitiateWithin with the binary post-grace model, 1 / (1 - pi) of the binary model at G with
-# numerator 1 - pi-bar once e = G. No covariate-by-time interactions.
+# numerator 1 - pi-bar once e = G. No covariate-by-time interactions. A logistic model with time-varying
+# covariates adds, per interval, the time-varying part of the person's linear predictor from the episodes
+# of `model$timeVarying$predictions` (plan section 6).
 refDayWeight <- function(model, rowId, days, sameDayOrdering) {
   deviationFirst <- sameDayOrdering == "deviationFirst"
   if (model$kind == "binary") {
@@ -379,6 +381,14 @@ refDayWeight <- function(model, rowId, days, sameDayOrdering) {
   if (length(linearPredictor) == 0) {
     linearPredictor <- NA_real_
   }
+  timeVaryingPart <- NULL
+  if (!is.null(model$timeVarying$predictions)) {
+    timeVaryingPart <- rep(0, nrow(model$intervals))
+    episodes <- model$timeVarying$predictions[model$timeVarying$predictions$rowId == rowId, ]
+    for (i in seq_len(nrow(episodes))) {
+      timeVaryingPart[seq(episodes$fromInterval[i], episodes$toInterval[i]) + 1] <- episodes$value[i]
+    }
+  }
   survival <- function(day, linearPredictor, numerator) {
     if (day < 0) {
       return(1)
@@ -391,6 +401,9 @@ refDayWeight <- function(model, rowId, days, sameDayOrdering) {
     intervals <- if (numerator) model$numerator$intervals else model$intervals
     complete <- model$intervals$endDay <= day
     eta <- intervals$baseline[complete] + if (numerator) 0 else linearPredictor
+    if (!numerator && !is.null(timeVaryingPart)) {
+      eta <- eta + timeVaryingPart[complete]
+    }
     return(prod(1 - stats::plogis(eta)))
   }
   weight <- 1 / vapply(e, survival, numeric(1), linearPredictor = linearPredictor, numerator = FALSE)

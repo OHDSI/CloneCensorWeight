@@ -120,8 +120,12 @@
 # Returns a new CohortMethodData whose cohorts are `cohorts` and whose covariates are the source
 # covariates of those rows. With `rowIdMap` (columns newRowId and rowId), `cohorts$rowId` holds new row
 # IDs, and each new row gets the covariates of the source row it maps to. CohortMethod columns missing
-# from `cohorts` are filled from the source row. The caller must close the result.
-.createCmDataView <- function(cloneCensorWeightData, cohorts, rowIdMap = NULL) {
+# from `cohorts` are filled from the source row. `extraCovariates` (NULL, or a data frame with rowId,
+# covariateId and covariateValue, the rowIds those of `cohorts`): time-varying covariates added to the
+# covariates, with the rows of their covariateRef and analysisRef (timeVaryingCovariateRef and
+# timeVaryingAnalysisRef of the data); with `sourceCovariates = FALSE` the covariates are those only.
+# The caller must close the result.
+.createCmDataView <- function(cloneCensorWeightData, cohorts, rowIdMap = NULL, extraCovariates = NULL, sourceCovariates = TRUE) {
   errorMessages <- checkmate::makeAssertCollection()
   .assertCloneCensorWeightData(cloneCensorWeightData, add = errorMessages)
   checkmate::assertDataFrame(cohorts, add = errorMessages)
@@ -158,19 +162,40 @@
     cohorts = cohorts,
     rowIdMap = tibble(newRowId = cohorts$rowId, rowId = sourceRowIds)
   )
-  view$sourceCovariates <- cloneCensorWeightData$covariates
-  .andromedaExecute(view, "
-    CREATE TABLE covariates AS
-    SELECT rowIdMap.newRowId AS rowId,
-      sourceCovariates.covariateId,
-      sourceCovariates.covariateValue
-    FROM sourceCovariates
-    INNER JOIN rowIdMap
-      ON sourceCovariates.rowId = rowIdMap.rowId;")
-  view$sourceCovariates <- NULL
+  if (sourceCovariates) {
+    view$sourceCovariates <- cloneCensorWeightData$covariates
+    .andromedaExecute(view, "
+      CREATE TABLE covariates AS
+      SELECT rowIdMap.newRowId AS rowId,
+        sourceCovariates.covariateId,
+        sourceCovariates.covariateValue
+      FROM sourceCovariates
+      INNER JOIN rowIdMap
+        ON sourceCovariates.rowId = rowIdMap.rowId;")
+    view$sourceCovariates <- NULL
+  } else {
+    view$covariates <- tibble(rowId = cohorts$rowId[0], covariateId = numeric(0), covariateValue = numeric(0))
+  }
   view$rowIdMap <- NULL
   view$covariateRef <- cloneCensorWeightData$covariateRef
   view$analysisRef <- cloneCensorWeightData$analysisRef
+  if (!is.null(extraCovariates)) {
+    view$extraCovariates <- extraCovariates[, c("rowId", "covariateId", "covariateValue")]
+    view$extraCovariateRef <- cloneCensorWeightData$timeVaryingCovariateRef
+    view$extraAnalysisRef <- cloneCensorWeightData$timeVaryingAnalysisRef
+    .andromedaExecute(view, "
+      INSERT INTO covariates (rowId, covariateId, covariateValue)
+      SELECT rowId, covariateId, covariateValue FROM extraCovariates;")
+    .andromedaExecute(view, "
+      INSERT INTO covariateRef (covariateId, covariateName, analysisId, conceptId)
+      SELECT covariateId, covariateName, analysisId, conceptId FROM extraCovariateRef;")
+    .andromedaExecute(view, "
+      INSERT INTO analysisRef (analysisId, analysisName, domainId, startDay, endDay, isBinary, missingMeansZero)
+      SELECT analysisId, analysisName, domainId, startDay, endDay, isBinary, missingMeansZero FROM extraAnalysisRef;")
+    view$extraCovariates <- NULL
+    view$extraCovariateRef <- NULL
+    view$extraAnalysisRef <- NULL
+  }
 
   metaData <- attr(cloneCensorWeightData, "metaData")
   metaData$populationSize <- nrow(cohorts)

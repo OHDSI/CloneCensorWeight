@@ -137,6 +137,28 @@ CREATE TABLE @database_schema.@table_prefixccw_censoring_model_dist (
 	PRIMARY KEY(database_id, analysis_id, target_treatment_id, outcome_id, strategy_id, model, horizon, probability)
 );
 
+CREATE TABLE @database_schema.@table_prefixccw_time_varying_balance (
+	database_id VARCHAR NOT NULL,
+	analysis_id INT NOT NULL,
+	target_treatment_id BIGINT NOT NULL,
+	outcome_id BIGINT NOT NULL,
+	strategy_id INT NOT NULL,
+	day_band_start INT NOT NULL,
+	day_band_end INT,
+	covariate_id BIGINT NOT NULL,
+	persons_at_risk INT,
+	persons_followers INT,
+	person_days_at_risk FLOAT,
+	person_days_followers FLOAT,
+	mean_before_at_risk FLOAT,
+	mean_before_followers FLOAT,
+	mean_after_at_risk FLOAT,
+	mean_after_followers FLOAT,
+	std_diff_before FLOAT,
+	std_diff_after FLOAT,
+	PRIMARY KEY(database_id, analysis_id, target_treatment_id, outcome_id, strategy_id, day_band_start, covariate_id)
+);
+
 CREATE TABLE @database_schema.@table_prefixccw_weight_dist (
 	database_id VARCHAR NOT NULL,
 	analysis_id INT NOT NULL,

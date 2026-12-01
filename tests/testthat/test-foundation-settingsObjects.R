@@ -561,3 +561,111 @@ test_that("Saving and loading analysis and target-treatment-outcomes lists", {
 test_that("Constructors without arguments fail", {
   expect_error(TimeBasis$new(), "Must provide either")
 })
+
+test_that("Time-varying covariate settings: off unchanged, round trips and validation (plan T1)", {
+  # Off is stored as NULL, so the settings of earlier versions are unchanged. Names and JSON recorded
+  # at 9681e99 (control and prior are Cyclops's objects, whose fields change with Cyclops; the
+  # covariateSettings hold FeatureExtraction's defaults):
+  off <- createFitCensoringModelsArgs()
+  expect_null(off$useTimeVaryingCovariates)
+  offList <- off$toList()
+  expect_identical(names(offList), c(
+    "control", "prior", "stopOnError", "errorOnHighCorrelation", "maxCohortSizeForFitting", "includeCovariateIds",
+    "excludeCovariateIds", "useCovariates", "censoringMechanisms", "graceRegime", "initiateWithinModel",
+    "postGraceModel", "pooledLogisticEngine", "covariateTimeInteraction", "timeBasis", "hazardModelType"
+  ))
+  expect_identical(
+    as.character(jsonlite::toJSON(offList[-(1:2)], auto_unbox = TRUE, null = "null", digits = NA)),
+    '{"stopOnError":true,"errorOnHighCorrelation":true,"maxCohortSizeForFitting":250000,"includeCovariateIds":null,"excludeCovariateIds":null,"useCovariates":true,"censoringMechanisms":"artificial","graceRegime":"binaryAtG","initiateWithinModel":"binary","postGraceModel":"hazard","pooledLogisticEngine":"plr","covariateTimeInteraction":"day0","timeBasis":{"raw":true,"degree":2,"df":4,"intervalLength":1,"type":"indicator"},"hazardModelType":"logistic"}'
+  )
+  expect_identical(names(createGetDbCloneCensorWeightDataArgs()$toList()), c(
+    "covariateSettings", "maxCohortSize", "removeSubjectsWithPriorTreatment", "priorUseLookback", "firstOnly",
+    "washoutPeriod", "studyEndDate", "studyStartDate"
+  ))
+  expect_no_message(CcwAnalysis$new(json = createTestAnalysis()$toJson()))
+
+  # On: one custom covariate per transform, FeatureExtraction settings, and the non-default values.
+  covariates <- list(
+    createTimeVaryingCovariate(1, "Heart failure", "condition", conceptIds = 316139, addDescendants = FALSE),
+    createTimeVaryingCovariate(2, "Inpatient stay", "visit", conceptIds = c(9201, 262), transform = "current"),
+    createTimeVaryingCovariate(3, "Furosemide in the last 7 days", "drug", conceptIds = 956874, transform = "withinLast", windowDays = 7),
+    createTimeVaryingCovariate(4, "Heart rate", "measurement", conceptIds = 3027018, transform = "lastValue", unitConceptIds = 8541, lookbackDays = 0),
+    createTimeVaryingCovariate(5, "Heart rate 100 or more", "measurement", conceptIds = 3027018, transform = "lastValueInRange", valueRange = c(100, Inf)),
+    createTimeVaryingCovariate(6, "Heart rate measured", "measurement", conceptIds = 3027018),
+    createTimeVaryingCovariate(7, "Admission", "cohort", cohortId = 99, transform = "withinLast", windowDays = 3)
+  )
+  temporalSettings <- FeatureExtraction::createTemporalSequenceCovariateSettings(
+    useConditionEraStart = TRUE, timePart = "day", sequenceStartDay = 0, sequenceEndDay = 90,
+    includedCovariateConceptIds = 316139
+  )
+  expect_equal(covariates[[4]]$lookbackDays, 0)
+  expect_equal(covariates[[5]]$lookbackDays, 30)
+  expect_null(covariates[[1]]$lookbackDays)
+  settings <- createTimeVaryingCovariateSettings(covariates, temporalSettings, endDay = 90, lagDays = 0, analysisId = 951)
+  expectRoundTrip(settings, TimeVaryingCovariateSettings)
+  getDbArgs <- createGetDbCloneCensorWeightDataArgs(timeVaryingCovariateSettings = settings)
+  expectRoundTrip(getDbArgs, GetDbCloneCensorWeightDataArgs)
+  fitArgs <- createFitCensoringModelsArgs(
+    graceRegime = "naturalGrace", useTimeVaryingCovariates = TRUE, penalizeCustomTimeVaryingCovariates = TRUE,
+    maxPieceInflation = Inf, pieceInflationAction = "stop"
+  )
+  expectRoundTrip(fitArgs, FitCensoringModelsArgs)
+  expect_identical(FitCensoringModelsArgs$new(json = fitArgs$toJson())$maxPieceInflation, Inf)
+  expect_true(isTRUE(createFitCensoringModelsArgs(useTimeVaryingCovariates = TRUE)$useTimeVaryingCovariates))
+  createOnAnalysis <- function(getDbArgs = createGetDbCloneCensorWeightDataArgs(timeVaryingCovariateSettings = settings),
+                               strategies = createTestStrategies(),
+                               fitCensoringModelsArgs = fitArgs,
+                               fitOutcomeModelArgs = createFitOutcomeModelArgs()) {
+    createCcwAnalysis(1, "On", getDbArgs, CohortMethod::createCreateStudyPopulationArgs(),
+      createCreateClonesArgs(strategies = strategies), fitCensoringModelsArgs, createComputeWeightsArgs(),
+      fitOutcomeModelArgs = fitOutcomeModelArgs
+    )
+  }
+  expectRoundTrip(createOnAnalysis(), CcwAnalysis)
+
+  # Construct-time errors and warnings (plan section 3.3), one case each:
+  expect_error(createTimeVaryingCovariate(0, "x", "condition", conceptIds = 1), "id")
+  expect_error(createTimeVaryingCovariate(1, "x", "condition", conceptIds = 1, transform = "current"), "\"current\" is only for the domains")
+  expect_error(createTimeVaryingCovariate(1, "x", "drug", conceptIds = 1, transform = "lastValue"), "only for the domains \"measurement\" and \"observation\"")
+  expect_error(createTimeVaryingCovariate(1, "x", "drug", conceptIds = 1, transform = "withinLast"), "needs windowDays")
+  expect_error(createTimeVaryingCovariate(1, "x", "drug", conceptIds = 1, windowDays = 7), "windowDays is only for")
+  expect_error(createTimeVaryingCovariate(1, "x", "drug"), "conceptIds is required")
+  expect_error(createTimeVaryingCovariate(1, "x", "cohort"), "needs a cohortId")
+  expect_error(createTimeVaryingCovariate(1, "x", "drug", conceptIds = 1, valueRange = c(0, 1)), "only for the domains")
+  expect_error(createTimeVaryingCovariate(1, "x", "measurement", conceptIds = 1, transform = "lastValueInRange"), "needs valueRange")
+  expect_error(createTimeVaryingCovariate(1, "x", "measurement", conceptIds = 1, transform = "lastValue", valueRange = c(0, 1)), "not allowed")
+  expect_error(createTimeVaryingCovariate(1, "x", "drug", conceptIds = 1, lookbackDays = 30), "lookbackDays is only for")
+  expect_error(createTimeVaryingCovariateSettings(), "at least one source")
+  expect_error(createTimeVaryingCovariateSettings(temporalCovariateSettings = list()), "at least one source")
+  expect_identical(createTimeVaryingCovariateSettings(covariates[[1]])$toJson(), createTimeVaryingCovariateSettings(covariates[1])$toJson())
+  expect_error(createTimeVaryingCovariateSettings(covariates[c(1, 1)]), "must be unique")
+  expect_error(createTimeVaryingCovariateSettings(covariates, analysisId = 1000), "analysisId")
+  expect_error(
+    createTimeVaryingCovariateSettings(temporalCovariateSettings = FeatureExtraction::createTemporalCovariateSettings(useConditionOccurrence = TRUE)),
+    "createTemporalSequenceCovariateSettings"
+  )
+  expect_error(createTimeVaryingCovariateSettings(temporalCovariateSettings = temporalSettings), "sequenceEndDay = endDay \\(365\\)")
+  unrestricted <- FeatureExtraction::createTemporalSequenceCovariateSettings(useConditionEraStart = TRUE, timePart = "day", sequenceStartDay = 0, sequenceEndDay = 90)
+  expect_error(createTimeVaryingCovariateSettings(temporalCovariateSettings = unrestricted, endDay = 90), "allowUnrestrictedTemporalCovariates")
+  expect_no_error(createTimeVaryingCovariateSettings(temporalCovariateSettings = unrestricted, endDay = 90, allowUnrestrictedTemporalCovariates = TRUE))
+  expect_warning(createTimeVaryingCovariateSettings(covariates[4]), "no \"everSinceIndex\" covariate")
+  valueOnly <- FeatureExtraction::createTemporalSequenceCovariateSettings(useMeasurementValue = TRUE, timePart = "day", sequenceStartDay = 0, sequenceEndDay = 90, includedCovariateConceptIds = 3027018)
+  expect_warning(createTimeVaryingCovariateSettings(temporalCovariateSettings = valueOnly, endDay = 90), "MeasurementValue without Measurement")
+  expect_error(createFitCensoringModelsArgs(useTimeVaryingCovariates = TRUE, maxPieceInflation = 0.5), "maxPieceInflation")
+  expect_error(createFitCensoringModelsArgs(useTimeVaryingCovariates = TRUE, pieceInflationAction = "warn"), "pieceInflationAction")
+  expect_error(createOnAnalysis(getDbArgs = createGetDbCloneCensorWeightDataArgs()), "set timeVaryingCovariateSettings")
+  expect_error(createOnAnalysis(fitOutcomeModelArgs = createFitOutcomeModelArgs(varianceEstimator = "stackedSandwich")), "stackedSandwich")
+  expect_error(
+    createOnAnalysis(fitCensoringModelsArgs = createFitCensoringModelsArgs(hazardModelType = "cox", useTimeVaryingCovariates = TRUE)),
+    "weights of strategy 'Do not initiate within 7 days' use it"
+  )
+  expect_error(
+    createOnAnalysis(fitCensoringModelsArgs = createFitCensoringModelsArgs(initiateWithinModel = "hazard", useTimeVaryingCovariates = TRUE)),
+    "initiateWithinModel = \"hazard\" with graceRegime = \"binaryAtG\""
+  )
+  # The guard on the baseline covariates, independent of the feature:
+  expect_error(
+    createGetDbCloneCensorWeightDataArgs(covariateSettings = list(FeatureExtraction::createDefaultCovariateSettings(), temporalSettings)),
+    "must not contain temporal covariate settings"
+  )
+})

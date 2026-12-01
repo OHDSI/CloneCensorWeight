@@ -96,6 +96,50 @@ m5StrategyCif <- function(etaInitiation, etaOutcome, etaDeath, strategy, graceRe
   return(result)
 }
 
+# The CIF on days 0..maxDays under a strategy for one person (scalar linear predictors), with the
+# time-varying confounder of simulateCloneCensorWeightData() (DGP "a", no day-0 initiation parameters;
+# neverInitiate, notInitiateWithin, or initiateWithin under the natural grace period), by an exact
+# forward recursion written from the DGP definition. p[l + 1, s + 1] is the probability of being
+# event-free and alive at the start of a day with L = l and the treatment status s (0: not started;
+# 1: started on or before the DGP's graceEnd; 2: started after it). On day k come the outcome, then
+# death, then the onset (from L = 0; with the treated hazard when started before day k) and the start
+# (as the strategy says, or with the natural hazard given L(k)), which both act from day k + 1.
+m5ConfounderCif <- function(etaInitiation, etaOutcome, etaDeath, etaOnset, strategy, settings) {
+  confounder <- settings$timeVaryingConfounder
+  g <- settings$graceEnd
+  p <- matrix(0, 2, 3)
+  p[1, 1] <- 1
+  cif <- numeric(settings$maxDays + 1)
+  risk <- 0
+  for (k in 0:settings$maxDays) {
+    following <- matrix(0, 2, 3)
+    startedColumn <- if (k <= g) 2 else 3
+    for (l in 0:1) {
+      natural <- stats::plogis(etaInitiation + confounder$initiationCoefficient * l)
+      for (s in 0:2) {
+        hY <- stats::plogis(etaOutcome + settings$treatmentEffect * (s == 1 && k > g) + confounder$outcomeCoefficient * l)
+        hD <- stats::plogis(etaDeath + confounder$deathCoefficient * l)
+        risk <- risk + p[l + 1, s + 1] * hY
+        alive <- p[l + 1, s + 1] * (1 - hY) * (1 - hD)
+        toL1 <- if (l == 1) 1 else stats::plogis(etaOnset + confounder$treatmentCoefficient * (s > 0))
+        start <- 0
+        if (s == 0) {
+          start <- switch(strategy$type,
+            neverInitiate = 0,
+            notInitiateWithin = if (k <= strategy$graceEnd) 0 else natural,
+            initiateWithin = if (k < strategy$graceStart) 0 else if (k >= strategy$graceEnd) 1 else natural
+          )
+        }
+        following[, s + 1] <- following[, s + 1] + alive * (1 - start) * c(1 - toL1, toL1)
+        following[, startedColumn] <- following[, startedColumn] + alive * start * c(1 - toL1, toL1)
+      }
+    }
+    p <- following
+    cif[k + 1] <- risk
+  }
+  return(cif)
+}
+
 # Gauss-Hermite nodes and weights for the standard normal density (Golub-Welsch: eigen decomposition of
 # the Jacobi matrix of the probabilists' Hermite polynomials).
 m5GaussHermite <- function(m = 40) {
@@ -107,24 +151,37 @@ m5GaussHermite <- function(m = 40) {
 }
 
 # The population risk at each day 0..maxDays under a strategy, for settings with one binary and one
-# normal covariate: a sum over the binary value and Gauss-Hermite quadrature over the normal one.
+# normal covariate: a sum over the binary value and Gauss-Hermite quadrature over the normal one. With a
+# time-varying confounder, from m5ConfounderCif() (natural grace period).
 m5ExactRisks <- function(settings, strategy, graceRegime = "binaryAtG") {
   stopifnot(settings$nCovariates == 2)
   eta <- function(hazard, coefficients, x1, x2) stats::qlogis(hazard) + coefficients[1] * x1 + coefficients[2] * x2
   quadrature <- m5GaussHermite()
   risks <- numeric(settings$maxDays + 1)
+  confounder <- settings$timeVaryingConfounder
   for (x1 in 0:1) {
     px1 <- ifelse(x1 == 1, settings$binaryPrevalence, 1 - settings$binaryPrevalence)
     for (k in seq_along(quadrature$nodes)) {
       x2 <- quadrature$nodes[k]
-      cif <- m5StrategyCif(
-        etaInitiation = eta(settings$initiationHazard, settings$initiationCoefficients, x1, x2),
-        etaOutcome = eta(settings$outcomeHazard, settings$outcomeCoefficients, x1, x2),
-        etaDeath = eta(settings$deathHazard, settings$deathCoefficients, x1, x2),
-        strategy = strategy,
-        graceRegime = graceRegime,
-        settings = settings
-      )
+      if (!is.null(confounder)) {
+        cif <- m5ConfounderCif(
+          etaInitiation = eta(settings$initiationHazard, settings$initiationCoefficients, x1, x2),
+          etaOutcome = eta(settings$outcomeHazard, settings$outcomeCoefficients, x1, x2),
+          etaDeath = eta(settings$deathHazard, settings$deathCoefficients, x1, x2),
+          etaOnset = eta(confounder$onsetHazard, confounder$onsetCoefficients, x1, x2),
+          strategy = strategy,
+          settings = settings
+        )
+      } else {
+        cif <- m5StrategyCif(
+          etaInitiation = eta(settings$initiationHazard, settings$initiationCoefficients, x1, x2),
+          etaOutcome = eta(settings$outcomeHazard, settings$outcomeCoefficients, x1, x2),
+          etaDeath = eta(settings$deathHazard, settings$deathCoefficients, x1, x2),
+          strategy = strategy,
+          graceRegime = graceRegime,
+          settings = settings
+        )
+      }
       risks <- risks + px1 * quadrature$weights[k] * cif
     }
   }
@@ -350,4 +407,30 @@ m5HandBalance <- function(x, treatment, weight = rep(1, length(treatment)), weig
     )
   })
   return(do.call(rbind, result))
+}
+
+# Simulated data with the time-varying confounder (covariate 1003: an onset that makes starting less
+# likely and the outcome more likely, plan section 10.1) and their clones for `strategies`, followed
+# through day `maxDays`.
+m5TvClones <- function(strategies, n = 150, maxDays = 20, seed = 1) {
+  data <- simulateCloneCensorWeightData(
+    n = n, maxDays = maxDays, graceEnd = 7, initiationHazard = 0.1, seed = seed,
+    timeVaryingConfounder = list(onsetHazard = 0.05, initiationCoefficient = -1, outcomeCoefficient = 1)
+  )
+  population <- suppressMessages(createStudyPopulation(data, outcomeId = 3, createStudyPopulationArgs = CohortMethod::createCreateStudyPopulationArgs(
+    riskWindowEnd = maxDays, endAnchor = "cohort start"
+  )))
+  clones <- suppressMessages(createClones(population, data, createCreateClonesArgs(strategies = strategies)))
+  return(list(data = data, clones = clones))
+}
+
+# The confounder's value L(k) by hand, read from the data's rows, for the persons `rowIds` of a hazard
+# model's risk set (rows) on days 0..horizon (columns), held at its value of the person's last day at
+# risk after it.
+m5TvValues <- function(model, data, rowIds) {
+  rows <- dplyr::collect(data$timeVaryingCovariates)
+  onset <- rows$startDay[match(rowIds, rows$rowId)]
+  lastDay <- model$predictions$lastDay[match(rowIds, model$predictions$rowId)]
+  days <- 0:model$horizon
+  return(outer(seq_along(rowIds), days, function(i, k) as.numeric(!is.na(onset[i]) & onset[i] <= pmin(k, lastDay[i]))))
 }

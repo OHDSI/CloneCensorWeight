@@ -64,6 +64,19 @@
 #' persons who reach day `G` untreated, the risk set of the hazard model on day `G`, so the check does
 #' not choose between them.
 #'
+#' When the hazard model uses time-varying covariates (`useTimeVaryingCovariates = TRUE` in
+#' [createFitCensoringModelsArgs()]), the groups are those of its baseline part (`1 - S(G | X)` with the
+#' time-varying part 0): the time-varying part along a person's path would compare initiators and others
+#' on covariates measured at different times. With `cloneCensorWeightData`, the strata are also crossed
+#' with the time-varying part of its linear predictor on each day, from the covariates' values of that day
+#' (on the day's interval of the model) in initiated and not-initiated person-time alike: its distinct
+#' values when there are at most `numberOfGroups` (for example the levels of binary covariates), else
+#' `numberOfGroups` groups of it of about equal person-days. Otherwise a covariate that changes after day
+#' 0, makes starting less likely and the outcome more likely would raise a flag when starting has no
+#' effect. The summary then has the column `byTimeVarying`. Since these strata use the covariates after
+#' the start, an effect of starting that acts through them (starting changes the covariates, which change
+#' the outcome) is hidden.
+#'
 #' @param clones          An object of type [CcwClones] as created by `createClones()` (or the
 #'                        weighted clones returned by [computeCensoringWeights()]).
 #' @param censoringModels `NULL`, or an object of class `CcwCensoringModels` as created by
@@ -71,6 +84,9 @@
 #' @param numberOfGroups  The number of groups (quantiles) of the predicted probability of starting.
 #' @param alpha           The level of the test behind the flag.
 #' @param stratifyByDay   Also stratify the Mantel-Haenszel rate ratio by the day of the grace period?
+#' @param cloneCensorWeightData `NULL`, or the object of type [CloneCensorWeightData] the censoring models
+#'                        were fit on, whose time-varying covariates stratify the rate ratio when the
+#'                        hazard model uses them.
 #'
 #' @return
 #' A tibble of class `CcwGracePeriodSelection` with columns `strategyId`, `grouping` (`"overall"` or
@@ -98,13 +114,16 @@
 #' close(data)
 #'
 #' @export
-computeGracePeriodSelection <- function(clones, censoringModels = NULL, numberOfGroups = 10, alpha = 0.05, stratifyByDay = TRUE) {
+computeGracePeriodSelection <- function(clones, censoringModels = NULL, numberOfGroups = 10, alpha = 0.05, stratifyByDay = TRUE, cloneCensorWeightData = NULL) {
   errorMessages <- checkmate::makeAssertCollection()
   .assertCcwClones(clones, add = errorMessages)
   checkmate::assertClass(censoringModels, "CcwCensoringModels", null.ok = TRUE, add = errorMessages)
   checkmate::assertInt(numberOfGroups, lower = 1, add = errorMessages)
   checkmate::assertNumber(alpha, lower = 0, upper = 1, add = errorMessages)
   checkmate::assertFlag(stratifyByDay, add = errorMessages)
+  if (!is.null(cloneCensorWeightData)) {
+    .assertCloneCensorWeightData(cloneCensorWeightData, add = errorMessages)
+  }
   checkmate::reportAssertions(collection = errorMessages)
   metaData <- attr(clones, "metaData")
   if (!is.null(censoringModels)) {
@@ -117,6 +136,7 @@ computeGracePeriodSelection <- function(clones, censoringModels = NULL, numberOf
   eventsFirst <- metaData$sameDayOrdering == "eventsFirst"
   rows <- list()
   summaries <- list()
+  byTimeVarying <- rep(FALSE, length(strategies))
   for (strategyId in seq_along(strategies)) {
     strategy <- strategies[[strategyId]]
     if (is.null(strategy$graceEnd)) {
@@ -143,7 +163,18 @@ computeGracePeriodSelection <- function(clones, censoringModels = NULL, numberOf
     )
     rows[[length(rows) + 1]] <- dplyr::mutate(strategyRows, strategyId = as.integer(strategyId), .before = 1)
     stratified <- any(hasPrediction)
-    strata <- if (stratified) {
+    # With a hazard model that uses time-varying covariates, and the data, the person-days are also
+    # stratified by the time-varying part of its linear predictor:
+    hazardModel <- .selectionHazardModel(censoringModels, strategy, graceEnd)
+    byTimeVarying[strategyId] <- stratified && !is.null(hazardModel$timeVarying) && !is.null(cloneCensorWeightData)
+    strata <- if (byTimeVarying[strategyId]) {
+      if (!"timeVaryingCovariates" %in% names(cloneCensorWeightData)) {
+        stop("The data have no time-varying covariates: pass the data the censoring models were fit on")
+      }
+      episodes <- .timeVaryingSelectionEpisodes(hazardModel, cloneCensorWeightData, graceEnd)
+      segments <- .timeVaryingSelectionSegments(episodes, personTime[hasPrediction, ], groups[hasPrediction], firstDay, numberOfGroups)
+      .selectionStrata(segments$personTime, segments$groups, firstDay, graceEnd, stratifyByDay)
+    } else if (stratified) {
       .selectionStrata(personTime[hasPrediction, ], groups[hasPrediction], firstDay, graceEnd, stratifyByDay)
     } else {
       .selectionStrata(personTime, rep(1L, nrow(personTime)), firstDay, graceEnd, stratifyByDay)
@@ -173,6 +204,11 @@ computeGracePeriodSelection <- function(clones, censoringModels = NULL, numberOf
     list(tibble(strategyId = integer(0), event = character(0), stratified = logical(0), byDay = logical(0), rateRatio = numeric(0), lb95 = numeric(0), ub95 = numeric(0), p = numeric(0), flag = logical(0))),
     summaries
   ))
+  # The column says which rate ratios are also stratified by the time-varying covariates, only when some
+  # are (so that the summary is that of earlier versions without them):
+  if (any(byTimeVarying)) {
+    attr(selection, "summary") <- dplyr::mutate(attr(selection, "summary"), byTimeVarying = byTimeVarying[.data$strategyId], .after = "byDay")
+  }
   attr(selection, "strategyLabels") <- vapply(strategies, function(strategy) as.character(strategy$label), character(1))
   attr(selection, "strategyTypes") <- vapply(strategies, function(strategy) as.character(strategy$type), character(1))
   class(selection) <- c("CcwGracePeriodSelection", class(selection))
@@ -210,14 +246,141 @@ computeGracePeriodSelection <- function(clones, censoringModels = NULL, numberOf
 }
 
 # 1 - S(G | X) from an initiation hazard model of the strategy's treatment whose horizon reaches G (NA
-# for persons outside its risk set, or for all without such a model).
+# for persons outside its risk set, or for all without such a model), without the time-varying part of a
+# model that uses time-varying covariates.
 .predictStartByGraceEnd <- function(censoringModels, strategy, graceEnd, rowIds) {
-  for (model in censoringModels) {
-    if (model$kind == "hazard" && model$treatment == strategy$treatment && model$horizon >= graceEnd) {
-      return(1 - .computeHazardSurvival(model, rowIds, graceEnd))
-    }
+  model <- .selectionHazardModel(censoringModels, strategy, graceEnd)
+  if (!is.null(model)) {
+    model$timeVarying <- NULL
+    return(1 - .computeHazardSurvival(model, rowIds, graceEnd))
   }
   return(rep(NA_real_, length(rowIds)))
+}
+
+# The initiation hazard model of the strategy's treatment whose horizon reaches G (the first of them), or
+# NULL.
+.selectionHazardModel <- function(censoringModels, strategy, graceEnd) {
+  for (model in censoringModels) {
+    if (model$kind == "hazard" && model$treatment == strategy$treatment && model$horizon >= graceEnd) {
+      return(model)
+    }
+  }
+  return(NULL)
+}
+
+# The time-varying part of a hazard model's linear predictor (gamma L(k): its time-varying covariates with
+# a non-zero coefficient, -Inf where one with a structural zero is non-zero) on days 0..graceEnd of the
+# persons of its risk set, from the covariates' values on the first day of each day's interval in the data
+# (not held after the person's last day at risk, as the model's predictions are), divided by the largest
+# absolute value over the model's risk set as in the fit (.getRiskSetTimeVaryingCovariates()). Returns
+# episodes (rowId, fromDay, toDay, value), which do not overlap within a person, with non-zero values.
+.timeVaryingSelectionEpisodes <- function(model, cloneCensorWeightData, graceEnd) {
+  coefficients <- model$coefficients[as.character(model$timeVarying$covariateIds)]
+  coefficients <- coefficients[coefficients != 0]
+  if (length(coefficients) == 0) {
+    return(tibble(rowId = integer(0), fromDay = numeric(0), toDay = numeric(0), value = numeric(0)))
+  }
+  intervalLength <- as.integer(model$timeBasis$intervalLength)
+  ref <- cloneCensorWeightData$timeVaryingCovariateRef |>
+    select("covariateId", "transform") |>
+    collect()
+  ref <- ref[ref$covariateId %in% as.numeric(names(coefficients)), , drop = FALSE]
+  andromeda <- Andromeda::andromeda()
+  on.exit(close(andromeda))
+  # One mapping through the later of each person's last interval at risk and the grace period's last:
+  graceInterval <- as.integer(graceEnd %/% intervalLength)
+  andromeda$tvLastIntervals <- tibble(rowId = model$predictions$rowId, lastInterval = as.integer(model$predictions$lastDay %/% intervalLength))
+  .mapTimeVaryingCovariates(andromeda, "tvMapped", tibble(rowId = model$predictions$rowId, lastInterval = pmax(as.integer(model$predictions$lastDay %/% intervalLength), graceInterval)), cloneCensorWeightData, ref, intervalLength)
+  scale <- .andromedaSql(andromeda, "
+    SELECT tvMapped.covariateId, MAX(ABS(tvMapped.covariateValue)) AS maxValue
+    FROM tvMapped
+    INNER JOIN tvLastIntervals
+      ON tvMapped.rowId = tvLastIntervals.rowId
+    WHERE tvMapped.fromInterval <= tvLastIntervals.lastInterval
+    GROUP BY tvMapped.covariateId;")
+  values <- .andromedaSql(andromeda, sprintf("
+    SELECT rowId, covariateId, fromInterval, LEAST(toInterval, %1$d) AS toInterval, covariateValue
+    FROM tvMapped
+    WHERE fromInterval <= %1$d;", graceInterval))
+  beta <- coefficients[as.character(values$covariateId)]
+  contribution <- ifelse(is.infinite(beta), beta, beta * values$covariateValue / scale$maxValue[match(values$covariateId, scale$covariateId)])
+  # The person's segments between the episodes' starts and ends (keys rowId * span + interval), and the
+  # sum of the contributions of the episodes that cover each:
+  span <- max(c(0, values$toInterval)) + 2
+  starts <- values$rowId * span + values$fromInterval
+  ends <- values$rowId * span + values$toInterval + 1
+  keys <- sort(unique(c(starts, ends)))
+  first <- match(starts, keys)
+  lengths <- match(ends, keys) - first
+  segment <- sequence(lengths, from = first)
+  covered <- rep(seq_along(contribution), lengths)
+  finite <- is.finite(contribution[covered])
+  value <- numeric(length(keys))
+  sums <- rowsum(contribution[covered][finite], segment[finite])
+  value[as.integer(rownames(sums))] <- sums[, 1]
+  value[unique(segment[!finite])] <- -Inf
+  used <- seq_along(keys) %in% segment & value != 0
+  rowIds <- floor(keys / span)
+  return(tibble(
+    rowId = rowIds[used],
+    fromDay = (keys[used] - rowIds[used] * span) * intervalLength,
+    toDay = (keys[which(used) + 1L] - rowIds[used] * span) * intervalLength - 1,
+    value = value[used]
+  ))
+}
+
+# The person-time of `personTime` (one row per person, with their prediction group `groups`) split into
+# segments on which the time-varying part of the hazard model's linear predictor is constant (`episodes`,
+# .timeVaryingSelectionEpisodes(); 0 outside them). The levels of the segments are the distinct values
+# when there are at most `numberOfGroups` (the levels of the binary covariates), and groups (quantiles,
+# weighted by person-days) of the values otherwise. Returns the segments as rows of personTime (with
+# `startDay`, `lastDay` the segment's last day, and the events on the person's last segment only) and
+# their strata: the prediction group crossed with the level.
+.timeVaryingSelectionSegments <- function(episodes, personTime, groups, firstDay, numberOfGroups) {
+  episodes <- tibble(
+    person = match(episodes$rowId, personTime$rowId),
+    fromDay = pmax(episodes$fromDay, firstDay),
+    toDay = episodes$toDay,
+    value = episodes$value
+  )
+  episodes <- episodes[!is.na(episodes$person), , drop = FALSE]
+  episodes$toDay <- pmin(episodes$toDay, personTime$lastDay[episodes$person])
+  episodes <- episodes[episodes$fromDay <= episodes$toDay, , drop = FALSE]
+  episodes <- episodes[order(episodes$person, episodes$fromDay), , drop = FALSE]
+  # The segments start on firstDay and wherever an episode starts or ends:
+  starts <- tibble(
+    person = c(seq_len(nrow(personTime)), episodes$person, episodes$person),
+    day = c(rep(firstDay, nrow(personTime)), episodes$fromDay, episodes$toDay + 1)
+  )
+  starts <- starts[starts$day <= personTime$lastDay[starts$person], , drop = FALSE]
+  starts <- unique(starts[order(starts$person, starts$day), , drop = FALSE])
+  isLast <- c(starts$person[-1] != starts$person[-nrow(starts)], TRUE)
+  ends <- c(starts$day[-1] - 1, NA)
+  ends[isLast] <- personTime$lastDay[starts$person[isLast]]
+  # The value of the episode that covers each segment's start (0 without one):
+  span <- max(personTime$lastDay) + 2
+  index <- findInterval(starts$person * span + starts$day, episodes$person * span + episodes$fromDay)
+  covered <- index > 0
+  covered[covered] <- episodes$person[index[covered]] == starts$person[covered] & episodes$toDay[index[covered]] >= starts$day[covered]
+  value <- rep(0, nrow(starts))
+  value[covered] <- episodes$value[index[covered]]
+  values <- sort(unique(value))
+  if (length(values) <= numberOfGroups) {
+    level <- match(value, values)
+  } else {
+    # Groups of about equal person-days by rank of the value; tied values share the group of the first:
+    days <- ends - starts$day + 1
+    below <- c(0, cumsum(as.vector(tapply(days, factor(value, levels = values), sum))))[match(value, values)]
+    level <- ceiling((below + 1) * numberOfGroups / sum(days))
+    level <- match(level, sort(unique(level)))
+  }
+  rows <- personTime[starts$person, , drop = FALSE]
+  rows$startDay <- as.integer(starts$day)
+  rows$lastDay <- as.integer(ends)
+  for (event in c("initiatedOutcome", "notInitiatedOutcome", "initiatedDeath", "notInitiatedDeath")) {
+    rows[[event]] <- rows[[event]] & isLast
+  }
+  return(list(personTime = rows, groups = (groups[starts$person] - 1L) * max(level) + level))
 }
 
 .selectionRows <- function(personTime, groups, grouping) {
@@ -251,7 +414,8 @@ computeGracePeriodSelection <- function(clones, censoringModels = NULL, numberOf
 
 # Per stratum (group, crossed with the day of the grace period when `byDay`): the initiated and
 # not-initiated person-days and their outcomes and deaths. With "eventsFirst" no person-time of day 0
-# is initiated, so day 0 (firstDay = 1) is left out.
+# is initiated, so day 0 (firstDay = 1) is left out. Each row's days start on firstDay, or on its
+# `startDay` (the segments of .timeVaryingSelectionSegments()).
 .selectionStrata <- function(personTime, groups, firstDay, graceEnd, byDay) {
   groupLevels <- sort(unique(groups))
   group <- match(groups, groupLevels)
@@ -271,9 +435,10 @@ computeGracePeriodSelection <- function(clones, censoringModels = NULL, numberOf
     return(matrix(counts, nDays + 1L, nGroups)[seq_len(nDays), , drop = FALSE])
   }
   notInitiatedEnd <- pmin(personTime$lastDay, personTime$initiatedFrom - 1L)
+  startDay <- if (is.null(personTime[["startDay"]])) rep(firstDay, nrow(personTime)) else personTime$startDay
   strata <- list(
-    initiatedDays = countDays(pmax(personTime$initiatedFrom, firstDay), personTime$lastDay),
-    notInitiatedDays = countDays(rep(firstDay, nrow(personTime)), notInitiatedEnd),
+    initiatedDays = countDays(pmax(personTime$initiatedFrom, startDay), personTime$lastDay),
+    notInitiatedDays = countDays(startDay, notInitiatedEnd),
     initiatedOutcomes = countEvents(personTime$initiatedOutcome),
     notInitiatedOutcomes = countEvents(personTime$notInitiatedOutcome),
     initiatedDeaths = countEvents(personTime$initiatedDeath),
@@ -330,7 +495,7 @@ computeGracePeriodSelection <- function(clones, censoringModels = NULL, numberOf
   writeLines("Grace-period selection check (rate ratio of outcome or death, initiated vs not initiated person-time):")
   for (i in seq_len(nrow(summary))) {
     row <- summary[i, ]
-    strata <- c(if (row$stratified) "group", if (isTRUE(row$byDay)) "day")
+    strata <- c(if (row$stratified) "group", if (isTRUE(row$byDay)) "day", if (isTRUE(row[["byTimeVarying"]])) "time-varying covariates")
     flag <- ""
     if (isTRUE(row$flag)) {
       flag <- " FLAG: initiated and not-initiated person-time differ in risk"
@@ -487,6 +652,19 @@ plotGracePeriodSelection <- function(gracePeriodSelection, labels = NULL, fileNa
 #' [createFitCensoringModelsArgs()]) the prediction at `G` is the probability of starting on day `G` of
 #' the persons who reach it untreated (binary model fit on them, or `1 - S(G | X) / S(G - 1 | X)`).
 #'
+#' With time-varying covariates (`useTimeVaryingCovariates = TRUE` in [createFitCensoringModelsArgs()]),
+#' the prediction of a hazard model is the same quantity, `1 - S(H)`, with the time-varying part of the
+#' linear predictor along each person's path up to their last day at risk, held at its value of that day
+#' after it: only covariates recorded while the person was untreated are used, so the predictions are
+#' comparable to those without time-varying covariates. (The weights that clones actually receive are
+#' those of [computeWeightSummary()].) The natural-grace binary model at `G` uses the covariates' value on
+#' day `G`. The attribute `timeVarying` then holds, per model that uses them and per time-varying
+#' covariate and level (`"zero"`, `"nonZero"`), the person-intervals (hazard model) or persons (binary
+#' model at `G`) of its fit (`atRisk`) and their `initiations`: a non-zero level without initiations is a
+#' structural zero of the hazard model (its hazard is 0, a weight factor of 1; a zero level without
+#' initiations stops the fit, see [fitCensoringModels()]), and in the binary model at `G` a level without
+#' starters leaves its persons without clones that represent them after `G`.
+#'
 #' @param clones          An object of type [CcwClones] as created by `createClones()`.
 #' @param censoringModels An object of class `CcwCensoringModels` as created by [fitCensoringModels()]
 #'                        on the same clones.
@@ -502,7 +680,9 @@ plotGracePeriodSelection <- function(gracePeriodSelection, labels = NULL, fileNa
 #' `shareExtreme`, the share whose probability of following the strategy is below `threshold`. The
 #' attribute `predictions` holds the predictions (`strategyId`, `model`, `graceRegime`, `day`, `rowId`,
 #' `probability`), and
-#' `strategyLabels` the strategy labels.
+#' `strategyLabels` the strategy labels. With time-varying covariates, the attribute `timeVarying` holds
+#' their levels (`strategyId`, `model`, `graceRegime`, `day`, `covariateId`, `level`, `atRisk`,
+#' `initiations`, see details).
 #'
 #' @example inst/examples/clones.R
 #' @examples
@@ -531,6 +711,7 @@ computePositivity <- function(clones, censoringModels, threshold = 0.01) {
   strategies <- metaData$strategies
   rows <- list()
   predictions <- list()
+  levels <- list()
   for (strategyId in seq_along(strategies)) {
     model <- censoringModels[[strategyId]]
     strategy <- strategies[[strategyId]]
@@ -540,6 +721,12 @@ computePositivity <- function(clones, censoringModels, threshold = 0.01) {
     if (isInitiateWithin) {
       graceRegime <- if (is.null(model$graceRegime)) "binaryAtG" else model$graceRegime
       firstDay <- .binaryModelFirstDay(strategy, graceRegime)
+    }
+    # The levels of the time-varying covariates of the models that use them (plan section 5.1):
+    for (levelModel in list(model, model$early)) {
+      if (!is.null(levelModel$timeVarying)) {
+        levels[[length(levels) + 1]] <- .timeVaryingLevels(levelModel, strategyId, graceRegime)
+      }
     }
     # Each entry: the model, its day, the predictions and whether the probability of following the
     # strategy is the prediction (starting) or its complement (not starting):
@@ -598,8 +785,33 @@ computePositivity <- function(clones, censoringModels, threshold = 0.01) {
   attr(positivity, "predictions") <- dplyr::bind_rows(predictions)
   attr(positivity, "threshold") <- threshold
   attr(positivity, "strategyLabels") <- vapply(strategies, function(strategy) as.character(strategy$label), character(1))
+  if (length(levels) > 0) {
+    attr(positivity, "timeVarying") <- dplyr::bind_rows(levels)
+  }
   class(positivity) <- c("CcwPositivity", class(positivity))
   return(positivity)
+}
+
+# The levels (zero, non-zero) of the time-varying covariates of a censoring model that uses them, from
+# its separation check (plan section 5.1): per covariate and level, the person-intervals (hazard model)
+# or persons (binary model at G) of its fit, `atRisk`, and their initiations (starts on day G).
+.timeVaryingLevels <- function(model, strategyId, graceRegime) {
+  levels <- model$timeVarying$diagnostics$levels
+  if (is.null(levels)) {
+    levels <- tibble(covariateId = numeric(0), level = character(0))
+  }
+  hazard <- model$kind == "hazard"
+  day <- as.integer(model$horizon)
+  return(tibble(
+    strategyId = rep(as.integer(strategyId), nrow(levels)),
+    model = rep(model$kind, nrow(levels)),
+    graceRegime = rep(graceRegime, nrow(levels)),
+    day = rep(day, nrow(levels)),
+    covariateId = as.numeric(levels$covariateId),
+    level = as.character(levels$level),
+    atRisk = as.numeric(if (hazard) levels$personIntervals else levels$persons),
+    initiations = as.numeric(if (hazard) levels$initiations else levels$starters)
+  ))
 }
 
 #' @export
@@ -672,6 +884,415 @@ plotPositivity <- function(positivity, labels = NULL, fileName = NULL) {
     ggplot2::ggsave(fileName, plot, width = 7, height = 4.5, dpi = 400)
   }
   return(plot)
+}
+
+# Time-varying covariate balance --------------------------------------------------------------------
+
+#' Check the balance of the time-varying covariates across each day's censoring decision
+#'
+#' @description
+#' Compares, for each strategy's censoring model and each day on which a clone can deviate from the
+#' strategy, the mean of each time-varying covariate among the persons at risk of deviating that day and
+#' among those who follow the strategy that day, before and after weighting by the inverse of the
+#' model's probability of following it. A well-specified censoring model balances them.
+#'
+#' @details
+#' For an initiation hazard model, the days are those on which not starting follows the strategy: days
+#' `0..H` of a `"neverInitiate"` strategy (`H` the model's horizon) and of a `"notInitiateWithin"`
+#' strategy (`H = G`), and the days before `graceStart` of an `"initiateWithin"` strategy. On day `k`,
+#' the persons *at risk* are those of the model's fit who are untreated, event-free and under follow-up
+#' before the decision of day `k`, weighted by `W(k) = 1 / S(k - 1)`, and the *followers* are those of
+#' them who do not start on day `k`, weighted by `W(k + 1) = 1 / S(k)`, where `S` is the model's
+#' probability of not starting, along the person's path of covariates. Because the expected value of
+#' `1(follow) / (1 - h_k)` given the history is 1, a correct model gives both groups the same weighted
+#' mean of every covariate's value `L(k)` in expectation (not by construction: the model's score
+#' equations are unweighted and pooled over days). For the natural-grace binary model at `G` of an
+#' `"initiateWithin"` strategy (`graceRegime = "naturalGrace"` in [createFitCensoringModelsArgs()], or
+#' its hazard model with `initiateWithinModel = "hazard"`), following is starting on day `G`: the persons
+#' at risk are all who reach day `G` untreated and under follow-up, weighted by `1 / S(graceStart - 1)` (1
+#' with `graceStart = 0`), and the followers those who start on day `G`, also weighted by `1 / p`, `p`
+#' their probability of starting on day `G`.
+#'
+#' For the covariates in a model, the check is of their functional form and of the constancy of their
+#' effects over time; for those left out (or penalized), of the imbalance that remains; for censoring
+#' models fit without time-varying covariates (`useTimeVaryingCovariates = FALSE`), of the imbalance that
+#' models of the baseline covariates leave.
+#'
+#' The weights are those the models imply, unstabilized and untruncated: this checks the censoring
+#' models, not the truncated weights of an analysis (see `shareTruncated` in [computeWeightSummary()]).
+#' All time-varying covariates of the data are compared, with their values (lag applied, not normalized)
+#' on the first day of each interval of the hazard model; with intervals longer than one day, "days" are
+#' the model's intervals, person-days are person-intervals, and an interval belongs to the band that
+#' holds its first day (so a band `0..0` can hold an interval of days `0..6`). The persons of a hazard
+#' model are those of its fit (a sample with `maxCohortSizeForFitting`); those of the binary model at `G`
+#' its whole risk set. Cox hazard models are left out, with a message.
+#'
+#' @param censoringModels       An object of class `CcwCensoringModels` as created by
+#'                              [fitCensoringModels()].
+#' @param cloneCensorWeightData The object of type [CloneCensorWeightData] the censoring models were fit
+#'                              on, with time-varying covariates.
+#' @param dayBandStarts         The first days of the bands of days over which the persons are pooled
+#'                              (each band runs through the day before the next start, the last through
+#'                              the model's last day; days before the first start are left out), or
+#'                              `NULL`: each day of the strategy's grace period (days `0..G`), then bands
+#'                              of 30 days (from day 0 for a strategy without a grace period).
+#'
+#' @return
+#' A tibble of class `CcwTimeVaryingBalance` with one row per strategy, model (`"hazard"`, or `"binary"`
+#' for the binary model at `G`), band of days (`dayBandStart`, `dayBandEnd`) and time-varying covariate
+#' (`covariateId`) that is not zero for everyone at risk in the band: the distinct persons at risk and
+#' following (`personsAtRisk`, `personsFollowers`), their person-days (`personDaysAtRisk`,
+#' `personDaysFollowers`), the distinct persons at risk and following whose covariate is not zero on at
+#' least one of their person-days in the band (`personsNonZeroAtRisk`, `personsNonZeroFollowers`; one
+#' person can carry a mean over person-days, so [exportToCsv()] censors the means of a group with fewer
+#' than `minCellCount` of them), the means of the covariate before (unweighted) and after weighting
+#' (`meanBeforeAtRisk`, `meanBeforeFollowers`, `meanAfterAtRisk`, `meanAfterFollowers`) and the
+#' standardized differences of the means of the followers and those at risk (`stdDiffBefore`,
+#' `stdDiffAfter`: the difference divided by the square root of the average of the two variances, `NA`
+#' when both are 0). The attribute `strategyLabels` holds the strategy labels.
+#'
+#' @examples
+#' data <- simulateCloneCensorWeightData(
+#'   n = 500, maxDays = 30, graceEnd = 7, seed = 1,
+#'   timeVaryingConfounder = list(onsetHazard = 0.05, initiationCoefficient = -1, outcomeCoefficient = 1)
+#' )
+#' population <- createStudyPopulation(
+#'   cloneCensorWeightData = data,
+#'   outcomeId = 3,
+#'   createStudyPopulationArgs = CohortMethod::createCreateStudyPopulationArgs(
+#'     riskWindowEnd = 30,
+#'     endAnchor = "cohort start"
+#'   )
+#' )
+#' clones <- createClones(population, data, createCreateClonesArgs(strategies = list(
+#'   createTreatmentStrategy(1, "Initiate within 7 days", "initiateWithin", graceEnd = 7),
+#'   createTreatmentStrategy(2, "Never initiate", "neverInitiate")
+#' )))
+#' censoringModels <- fitCensoringModels(
+#'   clones = clones,
+#'   cloneCensorWeightData = data,
+#'   fitCensoringModelsArgs = createFitCensoringModelsArgs(
+#'     prior = Cyclops::createPrior("laplace", exclude = c(0), variance = 1),
+#'     graceRegime = "naturalGrace",
+#'     useTimeVaryingCovariates = TRUE
+#'   )
+#' )
+#' balance <- computeTimeVaryingBalance(censoringModels, data)
+#' balance
+#' close(clones)
+#' close(data)
+#'
+#' @export
+computeTimeVaryingBalance <- function(censoringModels, cloneCensorWeightData, dayBandStarts = NULL) {
+  errorMessages <- checkmate::makeAssertCollection()
+  checkmate::assertClass(censoringModels, "CcwCensoringModels", add = errorMessages)
+  .assertCloneCensorWeightData(cloneCensorWeightData, add = errorMessages)
+  checkmate::assertIntegerish(dayBandStarts, lower = 0, any.missing = FALSE, min.len = 1, sorted = TRUE, unique = TRUE, null.ok = TRUE, add = errorMessages)
+  checkmate::reportAssertions(collection = errorMessages)
+  if (!"timeVaryingCovariates" %in% names(cloneCensorWeightData)) {
+    stop("The data have no time-varying covariates: extract them with timeVaryingCovariateSettings in createGetDbCloneCensorWeightDataArgs()")
+  }
+  strategies <- attr(censoringModels, "metaData")$strategies
+  ref <- cloneCensorWeightData$timeVaryingCovariateRef |>
+    select("covariateId", "transform") |>
+    collect()
+  ref <- ref[order(ref$covariateId), , drop = FALSE]
+  rows <- list()
+  # The rows of each hazard model and window, computed once (strategies can share a model):
+  computed <- list()
+  for (strategyId in seq_along(strategies)) {
+    strategy <- strategies[[strategyId]]
+    model <- censoringModels[[strategyId]]
+    graceStart <- if (is.null(strategy$graceStart)) 0L else as.integer(strategy$graceStart)
+    # The hazard model of the days on which not starting follows the strategy, and its last such day:
+    hazardModel <- NULL
+    if (strategy$type != "initiateWithin") {
+      hazardModel <- model
+      windowEnd <- as.integer(model$horizon)
+    } else if (graceStart > 0) {
+      hazardModel <- if (model$kind == "hazard") model else model$early
+      windowEnd <- graceStart - 1L
+    }
+    if (!is.null(hazardModel) && hazardModel$modelType == "cox") {
+      message(sprintf("computeTimeVaryingBalance() leaves out the Cox initiation hazard model of strategy %d", strategyId))
+    } else if (!is.null(hazardModel)) {
+      starts <- if (is.null(dayBandStarts)) .defaultDayBandStarts(strategy$graceEnd, windowEnd) else dayBandStarts
+      key <- list(hazardModel[c("coefficients", "predictions", "intervals", "interactions", "timeVarying")], windowEnd, starts)
+      same <- which(vapply(computed, function(entry) identical(entry$key, key), logical(1)))
+      if (length(same) == 0) {
+        computed[[length(computed) + 1]] <- list(key = key, rows = .hazardTimeVaryingBalance(hazardModel, windowEnd, starts, cloneCensorWeightData, ref))
+        same <- length(computed)
+      }
+      rows[[length(rows) + 1]] <- dplyr::mutate(computed[[same[1]]]$rows, strategyId = as.integer(strategyId), model = "hazard", .before = 1)
+    }
+    if (strategy$type == "initiateWithin" && identical(model$graceRegime, "naturalGrace")) {
+      graceEnd <- as.integer(strategy$graceEnd)
+      if (is.null(dayBandStarts) || any(dayBandStarts <= graceEnd)) {
+        rows[[length(rows) + 1]] <- dplyr::mutate(.naturalGraceTimeVaryingBalance(model, graceStart, graceEnd, cloneCensorWeightData, ref), strategyId = as.integer(strategyId), model = model$kind, .before = 1)
+      }
+    }
+  }
+  balance <- dplyr::bind_rows(c(list(.emptyTimeVaryingBalance()), rows))
+  attr(balance, "strategyLabels") <- vapply(strategies, function(strategy) as.character(strategy$label), character(1))
+  class(balance) <- c("CcwTimeVaryingBalance", class(balance))
+  return(balance)
+}
+
+.emptyTimeVaryingBalance <- function() {
+  return(tibble(
+    strategyId = integer(0), model = character(0), dayBandStart = integer(0), dayBandEnd = integer(0), covariateId = numeric(0),
+    personsAtRisk = integer(0), personsFollowers = integer(0), personDaysAtRisk = numeric(0), personDaysFollowers = numeric(0),
+    personsNonZeroAtRisk = integer(0), personsNonZeroFollowers = integer(0),
+    meanBeforeAtRisk = numeric(0), meanBeforeFollowers = numeric(0), meanAfterAtRisk = numeric(0), meanAfterFollowers = numeric(0),
+    stdDiffBefore = numeric(0), stdDiffAfter = numeric(0)
+  ))
+}
+
+# The balance rows of a pooled logistic hazard model on the intervals that start on days 0..windowEnd,
+# pooled over the day bands that start on `dayBandStarts` (computeTimeVaryingBalance()), over its fit
+# sample in blocks of `blockSize` persons. Each person's weights W(k) and W(k + 1) on the intervals of a
+# block are a persons x intervals matrix, and their cumulative sums give the weighted sums of each
+# episode of a covariate (value v on intervals a..b) in a band from two entries, so the cost is
+# O(person-intervals + episodes), never person-intervals x covariates.
+.hazardTimeVaryingBalance <- function(model, windowEnd, dayBandStarts, cloneCensorWeightData, ref, blockSize = 10000) {
+  fit <- model$predictions[model$predictions$inFit, , drop = FALSE]
+  intervalLength <- as.integer(model$timeBasis$intervalLength)
+  nIntervals <- sum(model$intervals$startDay <= windowEnd)
+  intervals <- seq_len(nIntervals) - 1L
+  modelLastInterval <- as.integer(fit$lastDay %/% intervalLength)
+  # A person at risk after the window follows the strategy through it:
+  lastInterval <- pmin(modelLastInterval, nIntervals - 1L)
+  initiates <- fit$y == 1 & modelLastInterval < nIntervals
+  bands <- .intervalBands(dayBandStarts, model$intervals$startDay[seq_len(nIntervals)], windowEnd)
+  bandIds <- which(!is.na(bands$firstInterval))
+  if (length(bandIds) == 0) {
+    return(.emptyTimeVaryingBalance()[, -(1:2)])
+  }
+  linearPredictorOf <- .hazardLinearPredictorFunction(model, fit$rowId, seq_len(nIntervals))
+  episodes <- .mapTimeVaryingCovariatesToTibble(tibble(rowId = fit$rowId, lastInterval = lastInterval), cloneCensorWeightData, ref, intervalLength)
+  episodes <- episodes[episodes$covariateValue != 0, , drop = FALSE]
+  episodes$person <- match(episodes$rowId, fit$rowId)
+  episodes$fromInterval <- pmax(episodes$fromInterval, min(bands$firstInterval[bandIds]))
+  episodes <- episodes[episodes$fromInterval <= episodes$toInterval, , drop = FALSE]
+  # Per band: persons and person-intervals at risk and following, and the sums of their weights:
+  totals <- matrix(0, length(bands$start), 6, dimnames = list(NULL, c("personsAtRisk", "personsFollowers", "personDaysAtRisk", "personDaysFollowers", "weightAtRisk", "weightFollowers")))
+  sums <- list()
+  cumulate <- function(m) {
+    for (k in seq_len(ncol(m))[-1]) {
+      m[, k] <- m[, k - 1] + m[, k]
+    }
+    return(cbind(0, m))
+  }
+  blocks <- split(seq_len(nrow(fit)), (seq_len(nrow(fit)) - 1L) %/% blockSize)
+  # The episodes of each block, split once (by the block's index, as the codes of a factor with a level
+  # per block):
+  blockOf <- structure(as.integer((episodes$person - 1L) %/% blockSize) + 1L, levels = as.character(seq_along(blocks)), class = "factor")
+  blockEpisodeRows <- split(seq_len(nrow(episodes)), blockOf)
+  for (blockIndex in seq_along(blocks)) {
+    block <- blocks[[blockIndex]]
+    eta <- linearPredictorOf(block)
+    # log S(k) through each interval, along the person's path (log(1 - expit(eta)) = -log(1 + exp(eta)),
+    # and -eta for eta > 30):
+    logOnePlus <- log1p(exp(eta))
+    large <- which(eta > 30)
+    logOnePlus[large] <- eta[large]
+    rm(eta)
+    logSurvival <- cumulate(-logOnePlus)[, -1, drop = FALSE]
+    rm(logOnePlus)
+    atRisk <- outer(lastInterval[block], intervals, ">=")
+    follows <- atRisk & !(outer(modelLastInterval[block], intervals, "==") & initiates[block])
+    weightFollowers <- exp(-logSurvival)
+    weightAtRisk <- cbind(1, weightFollowers[, -nIntervals, drop = FALSE])
+    weightAtRisk[!atRisk] <- 0
+    weightFollowers[!follows] <- 0
+    cumulativeAtRisk <- cumulate(weightAtRisk)
+    cumulativeFollowers <- cumulate(weightFollowers)
+    cumulativeFollowing <- cumulate(follows + 0)
+    blockLast <- lastInterval[block]
+    for (band in bandIds) {
+      first <- bands$firstInterval[band]
+      last <- bands$lastInterval[band]
+      following <- cumulativeFollowing[, last + 2L] - cumulativeFollowing[, first + 1L]
+      totals[band, ] <- totals[band, ] + c(
+        sum(blockLast >= first),
+        sum(following > 0),
+        sum(pmax(0L, pmin(blockLast, last) - first + 1L)),
+        sum(following),
+        sum(cumulativeAtRisk[, last + 2L] - cumulativeAtRisk[, first + 1L]),
+        sum(cumulativeFollowers[, last + 2L] - cumulativeFollowers[, first + 1L])
+      )
+    }
+    blockEpisodes <- episodes[blockEpisodeRows[[blockIndex]], , drop = FALSE]
+    if (nrow(blockEpisodes) == 0) {
+      next
+    }
+    local <- match(blockEpisodes$person, block)
+    firstBand <- bands$bandOfInterval[blockEpisodes$fromInterval + 1L]
+    count <- bands$bandOfInterval[blockEpisodes$toInterval + 1L] - firstBand + 1L
+    episode <- rep(seq_len(nrow(blockEpisodes)), count)
+    pairBand <- sequence(count, from = firstBand)
+    # (Bands that hold no interval's first day are left out.)
+    withInterval <- !is.na(bands$firstInterval[pairBand])
+    episode <- episode[withInterval]
+    pairBand <- pairBand[withInterval]
+    lo <- pmax(blockEpisodes$fromInterval[episode], bands$firstInterval[pairBand])
+    hi <- pmin(blockEpisodes$toInterval[episode], bands$lastInterval[pairBand])
+    personOf <- local[episode]
+    difference <- function(cumulative) cumulative[cbind(personOf, hi + 2L)] - cumulative[cbind(personOf, lo + 1L)]
+    value <- blockEpisodes$covariateValue[episode]
+    atRiskDays <- hi - lo + 1
+    followingDays <- difference(cumulativeFollowing)
+    atRiskWeight <- difference(cumulativeAtRisk)
+    followersWeight <- difference(cumulativeFollowers)
+    # Each person counts once per band and covariate among those with the covariate non-zero on a day at
+    # risk (every pair has one), and on a day of following the strategy (a person's episodes of a
+    # covariate can share a band):
+    pair <- ((pairBand - 1) * nrow(ref) + match(blockEpisodes$covariateId[episode], ref$covariateId) - 1) * length(block) + personOf
+    following <- followingDays > 0
+    firstFollowing <- numeric(length(pair))
+    firstFollowing[following] <- !duplicated(pair[following])
+    # Summed per band and covariate within the block (persons do not cross blocks), so that what is kept
+    # does not grow with the episodes:
+    group <- (as.integer(pairBand) - 1L) * nrow(ref) + match(blockEpisodes$covariateId[episode], ref$covariateId)
+    sums[[length(sums) + 1]] <- rowsum(cbind(
+      s1 = value * atRiskDays,
+      s2 = value^2 * atRiskDays,
+      f1 = value * followingDays,
+      f2 = value^2 * followingDays,
+      ws1 = value * atRiskWeight,
+      ws2 = value^2 * atRiskWeight,
+      wf1 = value * followersWeight,
+      wf2 = value^2 * followersWeight,
+      nonZeroAtRisk = as.numeric(!duplicated(pair)),
+      nonZeroFollowers = firstFollowing
+    ), group, reorder = FALSE)
+  }
+  sums <- do.call(rbind, sums)
+  if (is.null(sums) || nrow(sums) == 0) {
+    return(.emptyTimeVaryingBalance()[, -(1:2)])
+  }
+  total <- rowsum(sums, as.integer(rownames(sums)), reorder = FALSE)
+  group <- as.integer(rownames(total))
+  band <- (group - 1L) %/% nrow(ref) + 1L
+  rows <- .timeVaryingBalanceRows(
+    total,
+    totals[band, , drop = FALSE],
+    tibble(dayBandStart = bands$start[band], dayBandEnd = bands$end[band], covariateId = as.numeric(ref$covariateId[(group - 1L) %% nrow(ref) + 1L]))
+  )
+  return(rows[order(rows$dayBandStart, rows$covariateId), , drop = FALSE])
+}
+
+# The balance rows of the natural-grace model at G of an initiateWithin strategy (computeTimeVaryingBalance()):
+# the persons who reach day G untreated (the risk set of the binary model, or the persons of the hazard
+# model at risk on day G) and those of them who start on day G.
+.naturalGraceTimeVaryingBalance <- function(model, graceStart, graceEnd, cloneCensorWeightData, ref) {
+  if (model$kind == "binary") {
+    persons <- model$predictions
+    p <- persons$propensityScore
+  } else {
+    persons <- model$predictions[model$predictions$lastDay == graceEnd, , drop = FALSE]
+    p <- .hazardStartProbability(model, persons$rowId, graceEnd, graceEnd)
+  }
+  early <- rep(1, nrow(persons))
+  if (graceStart > 0) {
+    early <- .computeHazardSurvival(if (model$kind == "hazard") model else model$early, persons$rowId, graceStart - 1L)
+  }
+  weightAtRisk <- 1 / early
+  starts <- persons$y == 1
+  weightFollowers <- ifelse(starts, weightAtRisk / p, 0)
+  values <- .timeVaryingValuesOnDay(cloneCensorWeightData, ref, persons$rowId, graceEnd)
+  if (nrow(values) == 0) {
+    return(.emptyTimeVaryingBalance()[, -(1:2)])
+  }
+  person <- match(values$rowId, persons$rowId)
+  value <- values$covariateValue
+  covariate <- factor(values$covariateId, levels = sort(unique(values$covariateId)))
+  total <- function(x) as.vector(tapply(x, covariate, sum, default = 0))
+  # The persons with the covariate non-zero, each once:
+  nonZero <- value != 0 & !duplicated((as.integer(covariate) - 1) * nrow(persons) + person)
+  sums <- cbind(
+    s1 = total(value),
+    s2 = total(value^2),
+    f1 = total(value * starts[person]),
+    f2 = total(value^2 * starts[person]),
+    ws1 = total(value * weightAtRisk[person]),
+    ws2 = total(value^2 * weightAtRisk[person]),
+    wf1 = total(value * weightFollowers[person]),
+    wf2 = total(value^2 * weightFollowers[person]),
+    nonZeroAtRisk = total(nonZero),
+    nonZeroFollowers = total(nonZero & starts[person])
+  )
+  totals <- c(personsAtRisk = nrow(persons), personsFollowers = sum(starts), personDaysAtRisk = nrow(persons), personDaysFollowers = sum(starts), weightAtRisk = sum(weightAtRisk), weightFollowers = sum(weightFollowers))
+  return(.timeVaryingBalanceRows(
+    sums,
+    matrix(totals, nrow = nrow(sums), ncol = length(totals), byrow = TRUE, dimnames = list(NULL, names(totals))),
+    tibble(dayBandStart = rep(graceEnd, nrow(sums)), dayBandEnd = rep(graceEnd, nrow(sums)), covariateId = as.numeric(levels(covariate)))
+  ))
+}
+
+# The balance rows from the sums of each covariate's values (s1, s2 at risk, f1, f2 following; ws1, ws2,
+# wf1, wf2 weighted), the persons with it non-zero (nonZeroAtRisk, nonZeroFollowers) and the totals of
+# their band (personsAtRisk, personsFollowers, personDaysAtRisk, personDaysFollowers, weightAtRisk,
+# weightFollowers), with the columns of `keys`.
+.timeVaryingBalanceRows <- function(sums, totals, keys) {
+  mean <- function(sum, n) as.vector(ifelse(n > 0, sum / n, NA_real_))
+  variance <- function(sumSquares, sum, n) pmax(0, mean(sumSquares, n) - mean(sum, n)^2)
+  stdDiff <- function(meanFollowers, meanAtRisk, varianceFollowers, varianceAtRisk) {
+    sd <- sqrt((varianceFollowers + varianceAtRisk) / 2)
+    return(ifelse(sd > 0, (meanFollowers - meanAtRisk) / sd, NA_real_))
+  }
+  meanBeforeAtRisk <- mean(sums[, "s1"], totals[, "personDaysAtRisk"])
+  meanBeforeFollowers <- mean(sums[, "f1"], totals[, "personDaysFollowers"])
+  meanAfterAtRisk <- mean(sums[, "ws1"], totals[, "weightAtRisk"])
+  meanAfterFollowers <- mean(sums[, "wf1"], totals[, "weightFollowers"])
+  return(dplyr::bind_cols(keys, tibble(
+    personsAtRisk = as.vector(as.integer(totals[, "personsAtRisk"])),
+    personsFollowers = as.vector(as.integer(totals[, "personsFollowers"])),
+    personDaysAtRisk = as.vector(as.numeric(totals[, "personDaysAtRisk"])),
+    personDaysFollowers = as.vector(as.numeric(totals[, "personDaysFollowers"])),
+    personsNonZeroAtRisk = as.vector(as.integer(sums[, "nonZeroAtRisk"])),
+    personsNonZeroFollowers = as.vector(as.integer(sums[, "nonZeroFollowers"])),
+    meanBeforeAtRisk = meanBeforeAtRisk,
+    meanBeforeFollowers = meanBeforeFollowers,
+    meanAfterAtRisk = meanAfterAtRisk,
+    meanAfterFollowers = meanAfterFollowers,
+    stdDiffBefore = stdDiff(
+      meanBeforeFollowers, meanBeforeAtRisk,
+      variance(sums[, "f2"], sums[, "f1"], totals[, "personDaysFollowers"]), variance(sums[, "s2"], sums[, "s1"], totals[, "personDaysAtRisk"])
+    ),
+    stdDiffAfter = stdDiff(
+      meanAfterFollowers, meanAfterAtRisk,
+      variance(sums[, "wf2"], sums[, "wf1"], totals[, "weightFollowers"]), variance(sums[, "ws2"], sums[, "ws1"], totals[, "weightAtRisk"])
+    )
+  )))
+}
+
+#' @export
+print.CcwTimeVaryingBalance <- function(x, ...) {
+  writeLines("Balance of the time-varying covariates across each day's censoring decision (followers vs persons at risk, model-implied weights)")
+  .printTimeVaryingBalanceSummary(x)
+  writeLines("")
+  NextMethod()
+  invisible(x)
+}
+
+# The largest absolute standardized difference per strategy and model (and value of
+# useTimeVaryingCovariates, in computeCcwDiagnostics()), before and after weighting.
+.printTimeVaryingBalanceSummary <- function(balance) {
+  data <- as.data.frame(balance)
+  if (nrow(data) == 0) {
+    writeLines("No time-varying covariate is non-zero for the persons at risk of a censoring model")
+    return(invisible(NULL))
+  }
+  keys <- intersect(c("useTimeVaryingCovariates", "strategyId", "model"), colnames(data))
+  largest <- function(x) if (all(is.na(x))) NA_real_ else max(abs(x), na.rm = TRUE)
+  summary <- do.call(rbind, lapply(split(data, data[keys], drop = TRUE), function(d) {
+    cbind(d[1, keys, drop = FALSE], maxAbsStdDiffBefore = largest(d$stdDiffBefore), maxAbsStdDiffAfter = largest(d$stdDiffAfter))
+  }))
+  summary <- summary[do.call(order, unname(as.list(summary[keys]))), , drop = FALSE]
+  writeLines("Time-varying covariates, largest absolute standardized difference (followers vs at risk) before and after weighting:")
+  print(summary, row.names = FALSE, digits = 3)
+  invisible(NULL)
 }
 
 # Weights -----------------------------------------------------------------------------------------
@@ -1113,7 +1734,13 @@ plotWeightSummary <- function(weightSummary, labels = NULL, fileName = NULL) {
 #' truncation `basis` of [createComputeWeightsArgs()] (with percentile truncation), and `msmWeights` of
 #' [createFitOutcomeModelArgs()] (not for `modelType = "km"`). An `initiateWithinModel` or `graceRegime`
 #' variant that the pooled logistic hazard model's `intervalLength` does not allow (see
-#' [createFitCensoringModelsArgs()]) is left out. Pass `variants` for other combinations.
+#' [createFitCensoringModelsArgs()]) is left out. When the data have time-varying covariates, the other
+#' value of `useTimeVaryingCovariates` is a variant too, unless the censoring models cannot use them (see
+#' [createFitCensoringModelsArgs()]), or, to switch them on, the outcome model uses
+#' `varianceEstimator = "stackedSandwich"`, which does not support them (left out with a message); the
+#' `changes` of an analysis with them on and `graceRegime = "binaryAtG"` (with an `"initiateWithin"`
+#' strategy) say that its initiate arm is not adjusted for them after `G`. Pass `variants` for other
+#' combinations.
 #'
 #' `graceRegime` is not a modelling choice: `"binaryAtG"` and `"naturalGrace"` define different
 #' `"initiateWithin"` regimes (see [createFitCensoringModelsArgs()]), so their estimates differ when the
@@ -1147,7 +1774,8 @@ plotWeightSummary <- function(weightSummary, labels = NULL, fileName = NULL) {
 #' A tibble of class `CcwSensitivity` with columns `variant` (`"specified"` for the specified
 #' settings), `changes` (a description of the changed settings) and the columns of the estimates of
 #' [fitOutcomeModel()] (`estimand`, `estimate`, `logEstimate`, `seLogEstimate`, `se`, `lb95`, `ub95`,
-#' `p`). The attribute `variants` holds the settings of each variant. Each censoring model is fit once
+#' `p`). The attribute `variants` holds the settings of each variant (with `useTimeVaryingCovariates`
+#' when the data have time-varying covariates). Each censoring model is fit once
 #' and shared by the variants that use it. Variants whose censoring models differ only in the
 #' `covariateTimeInteraction` their hazard models record (for example settings whose interaction
 #' columns are all left out, see [computeCcwDiagnostics()]) have the same models: with the same weight
@@ -1191,8 +1819,9 @@ computeCcwSensitivity <- function(clones,
   checkmate::assertList(variants, names = "unique", null.ok = TRUE, add = errorMessages)
   checkmate::reportAssertions(collection = errorMessages)
   strategies <- attr(clones, "metaData")$strategies
+  timeVarying <- "timeVaryingCovariates" %in% names(cloneCensorWeightData)
   if (is.null(variants)) {
-    variants <- .defaultSensitivityVariants(strategies, fitCensoringModelsArgs, computeWeightsArgs, fitOutcomeModelArgs)
+    variants <- .defaultSensitivityVariants(strategies, fitCensoringModelsArgs, computeWeightsArgs, fitOutcomeModelArgs, timeVarying)
   }
   variants <- c(list(specified = list()), variants)
   base <- list(fitCensoringModelsArgs = fitCensoringModelsArgs, computeWeightsArgs = computeWeightsArgs, fitOutcomeModelArgs = fitOutcomeModelArgs)
@@ -1270,7 +1899,7 @@ computeCcwSensitivity <- function(clones,
     if (is.null(outcomeEstimates[[outcomeKey]])) {
       outcomeEstimates[[outcomeKey]] <- fitOutcomeModel(weightedClones[[weightsKey]], args$fitOutcomeModelArgs, cloneCensorWeightData = cloneCensorWeightData)$estimates
     }
-    changes <- .describeVariant(variants[[name]])
+    changes <- .withTimeVaryingNote(.describeVariant(variants[[name]]), args$fitCensoringModelsArgs, strategies)
     estimates[[name]] <- dplyr::mutate(outcomeEstimates[[outcomeKey]], variant = name, changes = changes, .before = 1)
     settings[[name]] <- tibble(
       variant = name,
@@ -1279,6 +1908,8 @@ computeCcwSensitivity <- function(clones,
       initiateWithinModel = args$fitCensoringModelsArgs$initiateWithinModel,
       graceRegime = args$fitCensoringModelsArgs$graceRegime,
       covariateTimeInteraction = args$fitCensoringModelsArgs$covariateTimeInteraction,
+      # Only for data with time-varying covariates, so that other settings tables keep their columns:
+      useTimeVaryingCovariates = if (timeVarying) isTRUE(args$fitCensoringModelsArgs$useTimeVaryingCovariates),
       stabilized = args$computeWeightsArgs$stabilized,
       truncationType = args$computeWeightsArgs$truncation$type,
       truncationBasis = args$computeWeightsArgs$truncation$basis,
@@ -1293,8 +1924,9 @@ computeCcwSensitivity <- function(clones,
   return(sensitivity)
 }
 
-# One variant per other value of each choice that the analysis uses.
-.defaultSensitivityVariants <- function(strategies, fitCensoringModelsArgs, computeWeightsArgs, fitOutcomeModelArgs) {
+# One variant per other value of each choice that the analysis uses (`timeVarying`: do the data have
+# time-varying covariates?).
+.defaultSensitivityVariants <- function(strategies, fitCensoringModelsArgs, computeWeightsArgs, fitOutcomeModelArgs, timeVarying = FALSE) {
   types <- vapply(strategies, function(strategy) strategy$type, character(1))
   variants <- list()
   add <- function(argsName, field, value) {
@@ -1308,14 +1940,20 @@ computeCcwSensitivity <- function(clones,
     }
   }
   if (any(types == "initiateWithin")) {
-    # Choices the hazard model's grid does not allow (.checkInitiateWithinHazardGrid()) are left out:
+    # Choices the hazard model's grid does not allow (.checkInitiateWithinHazardGrid()), or that cannot
+    # use the time-varying covariates when they are on (.timeVaryingAllows()), are left out:
+    allows <- function(field, value) {
+      args <- fitCensoringModelsArgs$clone(deep = TRUE)
+      args[[field]] <- value
+      return(.timeVaryingAllows(strategies, args))
+    }
     for (value in setdiff(c("binary", "hazard"), fitCensoringModelsArgs$initiateWithinModel)) {
-      if (.hazardGridAllows(strategies, fitCensoringModelsArgs, initiateWithinModel = value)) {
+      if (.hazardGridAllows(strategies, fitCensoringModelsArgs, initiateWithinModel = value) && allows("initiateWithinModel", value)) {
         add("fitCensoringModelsArgs", "initiateWithinModel", value)
       }
     }
     for (value in setdiff(c("binaryAtG", "naturalGrace"), fitCensoringModelsArgs$graceRegime)) {
-      if (.hazardGridAllows(strategies, fitCensoringModelsArgs, graceRegime = value)) {
+      if (.hazardGridAllows(strategies, fitCensoringModelsArgs, graceRegime = value) && allows("graceRegime", value)) {
         add("fitCensoringModelsArgs", "graceRegime", value)
       }
     }
@@ -1324,6 +1962,16 @@ computeCcwSensitivity <- function(clones,
   if (usesHazardModel && fitCensoringModelsArgs$hazardModelType == "logistic") {
     for (value in setdiff(c("day0", "none", "interval"), fitCensoringModelsArgs$covariateTimeInteraction)) {
       add("fitCensoringModelsArgs", "covariateTimeInteraction", value)
+    }
+  }
+  if (timeVarying) {
+    # The other value of the switch, when the models allow it (.timeVaryingAllows()) and the outcome
+    # model's variance estimator does:
+    value <- !isTRUE(fitCensoringModelsArgs$useTimeVaryingCovariates)
+    if (value && fitOutcomeModelArgs$varianceEstimator == "stackedSandwich") {
+      message("The sensitivity variant useTimeVaryingCovariates = TRUE is left out: varianceEstimator = \"stackedSandwich\" does not yet support time-varying covariates")
+    } else if (.timeVaryingAllows(strategies, .withTimeVaryingSwitch(fitCensoringModelsArgs$clone(deep = TRUE), value))) {
+      add("fitCensoringModelsArgs", "useTimeVaryingCovariates", value)
     }
   }
   truncation <- computeWeightsArgs$truncation
@@ -1353,6 +2001,36 @@ computeCcwSensitivity <- function(clones,
   return(!inherits(tryCatch(.checkInitiateWithinHazardGrid(strategies, args), error = function(e) e), "error"))
 }
 
+# Do the censoring models of these settings allow their value of useTimeVaryingCovariates
+# (.checkTimeVaryingStrategies(): not the Cox hazard model, nor initiateWithinModel = "hazard" with
+# graceRegime = "binaryAtG", when a strategy's weights use them)?
+.timeVaryingAllows <- function(strategies, fitCensoringModelsArgs) {
+  if (!isTRUE(fitCensoringModelsArgs$useTimeVaryingCovariates)) {
+    return(TRUE)
+  }
+  return(!inherits(tryCatch(.checkTimeVaryingStrategies(strategies, fitCensoringModelsArgs), error = function(e) e), "error"))
+}
+
+# Sets useTimeVaryingCovariates of FitCensoringModelsArgs `args` (changed in place, and returned) to
+# `value`: on, with the defaults of createFitCensoringModelsArgs() for the other time-varying fields not
+# set; off, stored as NULL with those fields (as createFitCensoringModelsArgs() stores it), so that the
+# settings and fit keys are those of an analysis without time-varying covariates.
+.withTimeVaryingSwitch <- function(args, value) {
+  if (isTRUE(value)) {
+    args$useTimeVaryingCovariates <- TRUE
+    for (name in setdiff(.timeVaryingFitFields, "useTimeVaryingCovariates")) {
+      if (is.null(args[[name]])) {
+        args[[name]] <- eval(formals(createFitCensoringModelsArgs)[[name]])
+      }
+    }
+  } else {
+    for (name in .timeVaryingFitFields) {
+      args[[name]] <- NULL
+    }
+  }
+  return(args)
+}
+
 # Does an analysis use an initiation hazard model (whose covariateTimeInteraction then matters)? Every
 # strategy but initiateWithin does, and initiateWithin with initiateWithinModel = "hazard" or with
 # graceStart > 0 (the days before graceStart).
@@ -1376,9 +2054,24 @@ computeCcwSensitivity <- function(clones,
       }
       args[[argsName]][[field]] <- variant[[argsName]][[field]]
     }
+    switchValue <- variant[[argsName]][["useTimeVaryingCovariates"]]
+    if (argsName == "fitCensoringModelsArgs" && (isTRUE(switchValue) || isFALSE(switchValue))) {
+      .withTimeVaryingSwitch(args[[argsName]], switchValue)
+    }
     args[[argsName]]$validate()
   }
   return(args)
+}
+
+# The `changes` of a sensitivity variant, with a note when its initiate arm is not adjusted for the
+# time-varying covariates after G: useTimeVaryingCovariates = TRUE with graceRegime = "binaryAtG", whose
+# binary model at G keeps the baseline covariates (see createFitCensoringModelsArgs()).
+.withTimeVaryingNote <- function(changes, fitCensoringModelsArgs, strategies) {
+  if (isTRUE(fitCensoringModelsArgs$useTimeVaryingCovariates) && fitCensoringModelsArgs$graceRegime == "binaryAtG" &&
+    any(vapply(strategies, function(strategy) strategy$type == "initiateWithin", logical(1)))) {
+    changes <- paste(c(if (changes != "") changes, "initiate arm not adjusted for time-varying covariates after G"), collapse = "; ")
+  }
+  return(changes)
 }
 
 .describeVariant <- function(variant) {
@@ -1516,6 +2209,15 @@ plotCcwSensitivity <- function(sensitivity, estimands = NULL, fileName = NULL) {
 #' standardized difference was 0.27 with `"hazard"` and 0.002 with `"binary"`, whose risks were the
 #' biased ones). So when the selection check flags, balance cannot choose `postGraceModel`.
 #'
+#' When the data have time-varying covariates, the choices above have the specified
+#' `useTimeVaryingCovariates` (those whose censoring models cannot use time-varying covariates, see
+#' [createFitCensoringModelsArgs()], are left out when it is `TRUE`), and one more choice has the
+#' specified settings with its other value (not crossed with the others). `variants`, `calibration`,
+#' `positivity` (with its `predictions`) then have the column `useTimeVaryingCovariates`, the labels name
+#' it, and the result also holds `timeVaryingBalance`: [computeTimeVaryingBalance()] for the specified
+#' choice and the one with the other value. Strata by time-varying covariates in `strataCovariateIds`
+#' apply to the choices whose hazard models use them.
+#'
 #' The printed result flags what exceeds `diagnosticThresholds`.
 #'
 #' @param clones                      An object of type [CcwClones] as created by `createClones()`.
@@ -1556,7 +2258,8 @@ plotCcwSensitivity <- function(sensitivity, estimands = NULL, fileName = NULL) {
 #' `specified`; the `variant` label names `graceRegime` only when a strategy is `"initiateWithin"`),
 #' `calibration`,
 #' `gracePeriodSelection`, `weightSummary`, `balance`, `positivity`, `sensitivity` (`NULL` unless
-#' requested) and `thresholds`.
+#' requested) and `thresholds`; with time-varying covariates in the data, also `timeVaryingBalance` (see
+#' details).
 #'
 #' @example inst/examples/clones.R
 #' @examples
@@ -1647,29 +2350,45 @@ computeCcwDiagnostics <- function(clones,
     .hazardGridAllows(strategies, fitCensoringModelsArgs, variants$initiateWithinModel[i], variants$graceRegime[i])
   }, logical(1))
   variants <- variants[allowed, ]
-  variants$variant <- sprintf(
-    "postGraceModel = %s, covariateTimeInteraction = %s, initiateWithinModel = %s",
-    variants$postGraceModel, variants$covariateTimeInteraction, variants$initiateWithinModel
-  )
-  # The regime is named only when the analysis has an initiateWithin strategy, so the labels of other
-  # analyses stay as they were:
-  if (any(types == "initiateWithin")) {
-    variants$variant <- sprintf("%s, graceRegime = %s", variants$variant, variants$graceRegime)
-  }
   variants$specified <- variants$postGraceModel == fitCensoringModelsArgs$postGraceModel &
     variants$covariateTimeInteraction == fitCensoringModelsArgs$covariateTimeInteraction &
     variants$initiateWithinModel == fitCensoringModelsArgs$initiateWithinModel &
     variants$graceRegime == fitCensoringModelsArgs$graceRegime
-  variants <- dplyr::as_tibble(variants[order(!variants$specified), c("variant", "postGraceModel", "covariateTimeInteraction", "initiateWithinModel", "graceRegime", "specified")])
+  # With time-varying covariates in the data, the choices have the specified useTimeVaryingCovariates
+  # (those the censoring models cannot use with it are left out, .timeVaryingAllows()), and one more
+  # choice has the specified settings with its other value:
+  timeVarying <- "timeVaryingCovariates" %in% names(cloneCensorWeightData)
+  if (timeVarying) {
+    useTimeVarying <- isTRUE(fitCensoringModelsArgs$useTimeVaryingCovariates)
+    variants$useTimeVaryingCovariates <- useTimeVarying
+    variants <- variants[variants$specified | vapply(seq_len(nrow(variants)), function(i) {
+      .timeVaryingAllows(strategies, .variantArgs(fitCensoringModelsArgs, variants[i, ]))
+    }, logical(1)), ]
+    other <- variants[variants$specified, ]
+    other$useTimeVaryingCovariates <- !useTimeVarying
+    other$specified <- FALSE
+    if (nrow(other) == 1 && .timeVaryingAllows(strategies, .variantArgs(fitCensoringModelsArgs, other))) {
+      variants <- rbind(variants, other)
+    }
+  }
+  variants$variant <- sprintf(
+    "postGraceModel = %s, covariateTimeInteraction = %s, initiateWithinModel = %s",
+    variants$postGraceModel, variants$covariateTimeInteraction, variants$initiateWithinModel
+  )
+  # The regime is named only when the analysis has an initiateWithin strategy, and the switch only when
+  # the data have time-varying covariates, so the labels of other analyses stay as they were:
+  if (any(types == "initiateWithin")) {
+    variants$variant <- sprintf("%s, graceRegime = %s", variants$variant, variants$graceRegime)
+  }
+  if (timeVarying) {
+    variants$variant <- sprintf("%s, useTimeVaryingCovariates = %s", variants$variant, variants$useTimeVaryingCovariates)
+  }
+  variants <- dplyr::as_tibble(variants[order(!variants$specified), c("variant", "postGraceModel", "covariateTimeInteraction", "initiateWithinModel", "graceRegime", if (timeVarying) "useTimeVaryingCovariates", "specified")])
 
   # The censoring models of each choice, each model fit once (or taken from censoringModels):
   variantModels <- list()
   for (i in seq_len(nrow(variants))) {
-    args <- fitCensoringModelsArgs$clone(deep = TRUE)
-    args$postGraceModel <- variants$postGraceModel[i]
-    args$covariateTimeInteraction <- variants$covariateTimeInteraction[i]
-    args$initiateWithinModel <- variants$initiateWithinModel[i]
-    args$graceRegime <- variants$graceRegime[i]
+    args <- .variantArgs(fitCensoringModelsArgs, variants[i, ])
     # Warn about day-0 covariate windows once, and about a natural-grace regime without starts on day G
     # once (with the first variant of that regime):
     fitted <- .fitCensoringModelsWithFits(
@@ -1704,22 +2423,35 @@ computeCcwDiagnostics <- function(clones,
   }
 
   calibrations <- list()
+  # The "dailyHazard" rows of the hazard models with time-varying covariates, each computed once:
+  dailyHazardCache <- new.env()
   for (i in seq_len(nrow(variants))) {
     if (sameAs[i] == i) {
-      calibrations[[i]] <- computeCensoringModelCalibration(clones, variantModels[[i]], numberOfGroups, cloneCensorWeightData, strataCovariateIds)
+      # Time-varying covariates stratify the calibration of the hazard models that use them only:
+      strata <- strataCovariateIds
+      if (timeVarying && !.usesTimeVaryingHazardModel(variantModels[[i]])) {
+        strata <- setdiff(strata, dplyr::pull(cloneCensorWeightData$timeVaryingCovariateRef, "covariateId"))
+      }
+      calibrations[[i]] <- computeCensoringModelCalibration(clones, variantModels[[i]], numberOfGroups, cloneCensorWeightData, if (length(strata) > 0) strata, .dailyHazardCache = dailyHazardCache)
     } else {
       calibrations[[i]] <- calibrations[[sameAs[i]]]
       hazardRows <- calibrations[[i]]$model == "hazard"
       calibrations[[i]]$covariateTimeInteraction[hazardRows] <- variants$covariateTimeInteraction[i]
     }
+    if (timeVarying) {
+      calibrations[[i]] <- dplyr::mutate(dplyr::as_tibble(calibrations[[i]]), useTimeVaryingCovariates = variants$useTimeVaryingCovariates[i], .after = "graceRegime")
+    }
   }
   calibration <- dplyr::bind_rows(calibrations)
-  calibration <- calibration[!duplicated(calibration[, c("strategyId", "model", "covariateTimeInteraction", "graceRegime", "grouping", "covariateId", "group")]), ]
+  calibration <- calibration[!duplicated(calibration[, intersect(c("strategyId", "model", "covariateTimeInteraction", "graceRegime", "useTimeVaryingCovariates", "grouping", "covariateId", "dayBandStart", "group"), colnames(calibration))]), ]
 
   # With the sensitivity analysis, the weighted clones of the choices whose models its default variants
   # use (the specified choice, and those that change one design choice) are kept for it:
   changes <- (variants$postGraceModel != variants$postGraceModel[1]) + (variants$covariateTimeInteraction != variants$covariateTimeInteraction[1]) +
     (variants$initiateWithinModel != variants$initiateWithinModel[1]) + (variants$graceRegime != variants$graceRegime[1])
+  if (timeVarying) {
+    changes <- changes + (variants$useTimeVaryingCovariates != variants$useTimeVaryingCovariates[1])
+  }
   keep <- sensitivity & seq_len(nrow(variants)) %in% sameAs[changes <= 1]
   keptWeights <- list()
   on.exit(for (entry in keptWeights) close(entry$weightedClones))
@@ -1751,35 +2483,67 @@ computeCcwDiagnostics <- function(clones,
   # Positivity of the specified interaction setting, with the binary model at G of notInitiateWithin's
   # weights after G when there is one, and both models of initiateWithin:
   postGraceModel <- if ("binary" %in% postGraceModels) "binary" else fitCensoringModelsArgs$postGraceModel
-  positivityModels <- variantModels[variants$covariateTimeInteraction == fitCensoringModelsArgs$covariateTimeInteraction & variants$postGraceModel == postGraceModel]
-  if (length(positivityModels) == 0) {
-    positivityModels <- list(specifiedModels)
+  positivityIndex <- which(variants$covariateTimeInteraction == fitCensoringModelsArgs$covariateTimeInteraction & variants$postGraceModel == postGraceModel)
+  if (timeVarying) {
+    # Those of the specified useTimeVaryingCovariates, and the choice with its other value:
+    positivityIndex <- union(positivityIndex[variants$useTimeVaryingCovariates[positivityIndex] == useTimeVarying], which(variants$useTimeVaryingCovariates != useTimeVarying))
   }
-  positivity <- .combinePositivity(lapply(positivityModels, function(models) {
-    computePositivity(clones, models, diagnosticThresholds$positivityThreshold)
-  }))
+  if (length(positivityIndex) == 0) {
+    positivityIndex <- 1L
+  }
+  positivity <- .combinePositivity(
+    lapply(variantModels[positivityIndex], function(models) {
+      computePositivity(clones, models, diagnosticThresholds$positivityThreshold)
+    }),
+    useTimeVaryingCovariates = if (timeVarying) variants$useTimeVaryingCovariates[positivityIndex]
+  )
 
   diagnostics <- list(
     variants = variants,
     calibration = calibration,
-    gracePeriodSelection = computeGracePeriodSelection(clones, specifiedModels, numberOfGroups),
+    gracePeriodSelection = computeGracePeriodSelection(clones, specifiedModels, numberOfGroups, cloneCensorWeightData = cloneCensorWeightData),
     weightSummary = dplyr::bind_rows(weightSummaries),
     balance = dplyr::bind_rows(balance),
     positivity = positivity,
     sensitivity = if (sensitivity) computeCcwSensitivity(clones, cloneCensorWeightData, fitCensoringModelsArgs, computeWeightsArgs, fitOutcomeModelArgs, .censoringModelFits = fits, .weightedClones = keptWeights) else NULL,
     thresholds = diagnosticThresholds$toList()
   )
+  if (timeVarying) {
+    # The balance of the time-varying covariates across each day's decision, for the specified choice and
+    # the choice with the other value of useTimeVaryingCovariates:
+    balanceIndex <- c(1L, which(variants$useTimeVaryingCovariates != useTimeVarying))
+    timeVaryingBalance <- dplyr::bind_rows(lapply(balanceIndex, function(i) {
+      dplyr::mutate(dplyr::as_tibble(computeTimeVaryingBalance(variantModels[[i]], cloneCensorWeightData)), useTimeVaryingCovariates = variants$useTimeVaryingCovariates[i], .before = 1)
+    }))
+    diagnostics <- append(diagnostics, list(timeVaryingBalance = timeVaryingBalance), after = which(names(diagnostics) == "positivity"))
+  }
   class(diagnostics) <- "CcwDiagnostics"
   return(diagnostics)
 }
 
+# The FitCensoringModelsArgs of a choice of computeCcwDiagnostics() (a row of its variants): the
+# specified settings with its design choices.
+.variantArgs <- function(fitCensoringModelsArgs, variant) {
+  args <- fitCensoringModelsArgs$clone(deep = TRUE)
+  args$postGraceModel <- variant$postGraceModel
+  args$covariateTimeInteraction <- variant$covariateTimeInteraction
+  args$initiateWithinModel <- variant$initiateWithinModel
+  args$graceRegime <- variant$graceRegime
+  if (!is.null(variant[["useTimeVaryingCovariates"]])) {
+    .withTimeVaryingSwitch(args, variant[["useTimeVaryingCovariates"]])
+  }
+  return(args)
+}
+
 # The settings of the censoring models (FitCensoringModelsArgs$toList()) without the design choices that
-# computeCcwDiagnostics() compares, as JSON.
+# computeCcwDiagnostics() compares (with useTimeVaryingCovariates and the settings that go with it), as
+# JSON.
 .withoutDesignChoices <- function(argsList) {
   argsList$postGraceModel <- NULL
   argsList$initiateWithinModel <- NULL
   argsList$graceRegime <- NULL
   argsList$covariateTimeInteraction <- NULL
+  argsList[.timeVaryingFitFields] <- NULL
   return(.settingsJson(argsList))
 }
 
@@ -1812,17 +2576,32 @@ computeCcwDiagnostics <- function(clones,
   return(censoringModels)
 }
 
-# One CcwPositivity from several, each model of each strategy once (in strategy order).
-.combinePositivity <- function(positivities) {
-  positivity <- dplyr::bind_rows(lapply(positivities, dplyr::as_tibble))
-  keep <- !duplicated(positivity[, c("strategyId", "model", "graceRegime", "day")])
+# One CcwPositivity from several, each model of each strategy once (in strategy order). With
+# `useTimeVaryingCovariates` (one value per element of `positivities`), the rows, predictions and levels
+# of the time-varying covariates get that column, and each model is kept once per value.
+.combinePositivity <- function(positivities, useTimeVaryingCovariates = NULL) {
+  withSwitch <- function(table, i) {
+    if (is.null(useTimeVaryingCovariates) || is.null(table)) {
+      return(table)
+    }
+    return(dplyr::mutate(table, useTimeVaryingCovariates = useTimeVaryingCovariates[i], .after = "graceRegime"))
+  }
+  key <- c("strategyId", "model", "graceRegime", if (!is.null(useTimeVaryingCovariates)) "useTimeVaryingCovariates", "day")
+  positivity <- dplyr::bind_rows(lapply(seq_along(positivities), function(i) withSwitch(dplyr::as_tibble(positivities[[i]]), i)))
+  keep <- !duplicated(positivity[, key])
   positivity <- positivity[keep, ]
   positivity <- positivity[order(positivity$strategyId), ]
-  predictions <- dplyr::bind_rows(lapply(positivities, function(x) attr(x, "predictions")))
-  predictions <- predictions[!duplicated(predictions[, c("strategyId", "model", "graceRegime", "day", "rowId")]), ]
+  predictions <- dplyr::bind_rows(lapply(seq_along(positivities), function(i) withSwitch(attr(positivities[[i]], "predictions"), i)))
+  predictions <- predictions[!duplicated(predictions[, c(key, "rowId")]), ]
   attr(positivity, "predictions") <- predictions[order(predictions$strategyId), ]
   attr(positivity, "threshold") <- attr(positivities[[1]], "threshold")
   attr(positivity, "strategyLabels") <- attr(positivities[[1]], "strategyLabels")
+  levels <- lapply(seq_along(positivities), function(i) withSwitch(attr(positivities[[i]], "timeVarying"), i))
+  if (!all(vapply(levels, is.null, logical(1)))) {
+    levels <- dplyr::bind_rows(levels)
+    levels <- levels[!duplicated(levels[, c(key, "covariateId", "level")]), ]
+    attr(positivity, "timeVarying") <- levels[order(levels$strategyId), ]
+  }
   class(positivity) <- c("CcwPositivity", class(positivity))
   return(positivity)
 }
@@ -1852,9 +2631,10 @@ print.CcwDiagnostics <- function(x, ...) {
   .printSelectionFlags(x$gracePeriodSelection)
   writeLines("")
   calibration <- as.data.frame(x$calibration)
-  overall <- calibration[calibration$grouping == "overall", c("strategyId", "model", "covariateTimeInteraction", "graceRegime", "persons", "observed", "predicted")]
+  # (useTimeVaryingCovariates only for data with time-varying covariates.)
+  overall <- calibration[calibration$grouping == "overall", intersect(c("strategyId", "model", "covariateTimeInteraction", "graceRegime", "useTimeVaryingCovariates", "persons", "observed", "predicted"), colnames(calibration))]
   groups <- calibration[calibration$grouping == "prediction", ]
-  key <- function(d) paste(d$strategyId, d$model, d$covariateTimeInteraction, d$graceRegime)
+  key <- function(d) paste(d$strategyId, d$model, d$covariateTimeInteraction, d$graceRegime, d$useTimeVaryingCovariates)
   overall$largestGroupGap <- as.vector(tapply(abs(groups$observed - groups$predicted), key(groups), max)[key(overall)])
   writeLines("Calibration at the end of the grace period (in the large, and the largest gap over groups of the prediction):")
   print(overall, row.names = FALSE, digits = 3)
@@ -1868,9 +2648,14 @@ print.CcwDiagnostics <- function(x, ...) {
   writeLines(sprintf("Weights after truncation (flagged above %s or with an effective sample share below %s):", format(thresholds$maxWeightThreshold), format(thresholds$essFractionThreshold)))
   print(worst[order(worst$variant, worst$strategyId, worst$scale), ], row.names = FALSE, digits = 3)
   writeLines("")
-  positivity <- as.data.frame(x$positivity)[, c("strategyId", "model", "graceRegime", "day", "persons", "min", "median", "max", "shareExtreme")]
+  positivity <- as.data.frame(x$positivity)
+  positivity <- positivity[, intersect(c("strategyId", "model", "graceRegime", "useTimeVaryingCovariates", "day", "persons", "min", "median", "max", "shareExtreme"), colnames(positivity))]
   writeLines(sprintf("Positivity (share of persons whose probability of following the strategy is below %s):", format(thresholds$positivityThreshold)))
   print(positivity, row.names = FALSE, digits = 3)
+  if (!is.null(x$timeVaryingBalance)) {
+    writeLines("")
+    .printTimeVaryingBalanceSummary(x$timeVaryingBalance)
+  }
   if (!is.null(x$sensitivity)) {
     writeLines("")
     print(x$sensitivity)

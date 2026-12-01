@@ -80,6 +80,32 @@ on the persons who have not started before a day \code{firstDay > 0}: \code{grac
 \code{graceRegime = "naturalGrace"}); and \code{early} (with \code{graceStart > 0} and
 \code{initiateWithinModel = "binary"}), the initiation hazard model through \code{graceStart - 1}, a list
 with the elements of a hazard model above.
+\item \code{timeVarying} (only in models that use time-varying covariates, with \code{useTimeVaryingCovariates = TRUE} in \code{\link[=createFitCensoringModelsArgs]{createFitCensoringModelsArgs()}}: the pooled logistic hazard models, and the binary model
+at \code{G} under \code{graceRegime = "naturalGrace"}): a list with \code{covariateIds} (the time-varying covariates
+in the model) and \code{diagnostics}, whose \code{levels} table gives, per covariate that is not penalized and
+level (\code{"nonZero"}, \code{"zero"}), the person-intervals and initiations of a hazard model (persons and
+starters on day \code{G} of the binary model). In a hazard model, a non-zero level in which nobody
+initiates is a structural zero: its person-intervals leave the fit, with a hazard of 0 (coefficient
+\code{-Inf}); a level in which everybody initiates, or a zero level in which nobody does (every initiation
+has the covariate non-zero), stops the fit, or with \code{stopOnError = FALSE} leaves the covariate out
+(remedies: \code{excludeCovariateIds}, or \code{penalizeCustomTimeVaryingCovariates = TRUE}). With the
+indicator time basis (one parameter per interval), a binary covariate whose levels pass these checks
+but that is separated within the intervals (in every interval either nobody with it zero initiates or
+everyone at risk with it non-zero does, the same the other way round, or it takes one value within
+every interval) has no finite coefficient either, and stops in the same way. The checks are
+repeated on the person-intervals that remain after a structural zero leaves. When the model is fit on
+a sample (\code{maxCohortSizeForFitting}, \code{maxPieceInflation}) and such a level does not hold in the whole
+risk set, the model is fit on the whole risk set (with a message) when its budget allows, and
+otherwise this stops in the same way. In the binary model at \code{G}, the persons of a level (zero or
+non-zero) in which nobody starts leave its fit with a probability of 0, and those of a level in which
+everybody starts with 1, again until no level of the remaining persons is separated. Hazard models
+also have \code{predictions}, a tibble \verb{rowId, fromInterval, toInterval, value} with the time-varying part
+of the linear predictor of every person of the risk set on the intervals \code{fromInterval..toInterval}
+(up to the person's last interval at risk; non-zero values only), which the linear predictor of
+interval \code{k} adds; and the \code{diagnostics} \code{piecesPerPerson} (mean and maximum, \code{"plr"}),
+\code{cyclopsValues} and \code{cyclopsValuesWithoutTimeVarying} (the values of the fit with and without them,
+counted for its budget, see \code{maxPieceInflation}), \code{fitSample} (the persons before and after the
+budget) and \code{predictionRows}.
 }
 
 The \code{metaData} attribute holds the outcome ID, same-day ordering, competing events, strategies and
